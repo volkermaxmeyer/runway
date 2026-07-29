@@ -10,13 +10,16 @@ When you run several Claude Code sessions, you can't see how close any of them i
 
 - The menubar shows the **fullest** active session; with several open, it appends the count — e.g. `🟡 72% · 3` (that's the max, not a sum).
 - Clicking opens a dropdown with every active session: project name, percent, absolute token count.
-- Sessions with no activity for 10 minutes drop off the menubar and dropdown automatically.
+- Sessions disappear as soon as their `claude` process exits — not on a timer.
 
 ## How it works
 
 - Reads `~/.claude/projects/**/*.jsonl` (Claude Code session logs), polling every 15s.
-- A session counts as active if its log file was written in the last 10 minutes; subagent logs are skipped.
-- Context = `input_tokens + cache_creation_input_tokens + cache_read_input_tokens` from the last assistant line.
+- A session counts as active if a `claude` process is running in its working directory (`ps` + `lsof -d cwd`). Liveness is decided by the process, never by a timestamp — an open session that sits idle mid-answer must not vanish. The 24h file window only skips obviously old logs before parsing, for speed.
+- One line per working directory: the most recently written log wins. Process detection resolves folders, not individual files, so several terminals in the same folder collapse into one entry.
+- Subagent logs are skipped.
+- Context = `input_tokens + cache_creation_input_tokens + cache_read_input_tokens` from the last real assistant turn. Interrupted requests leave a `<synthetic>` placeholder carrying an all-zero usage block; those are ignored, otherwise a full session would read as 0%.
+- If process detection itself fails (missing binary, timeout), Runway falls back to a 10-minute file window and logs a warning to stderr. It shows sessions in that mode but stays silent — it can't tell which folder is really running.
 - Context window per model: Opus / Sonnet / Fable / Mythos → 1M, Haiku → 200K, unknown → 200K (conservative).
 - The project name comes from the `cwd` field in the session log.
 - Notifications fire once per threshold crossing (60% yellow, 80% red), tracked per session.
@@ -36,15 +39,23 @@ cd runway
 python3 -m venv venv
 ./venv/bin/pip install -r requirements.txt
 
-./venv/bin/python runway.py          # run directly, without an app bundle
-./venv/bin/python make_icon.py       # regenerate icon.icns
-./venv/bin/python setup.py py2app    # build the bundle → dist/Runway.app
+make install                         # build + deploy to /Applications + restart
+```
 
-# install into /Applications
+Other targets: `make run` (run directly, no bundle — the menu then shows "dev"), `make test` (requires `./venv/bin/pip install -r requirements-dev.txt`), `make icon`, `make build`, `make clean`.
+
+Use `make install` rather than building by hand. A running `.app` is a frozen snapshot with no link to the source, so "committed" and "installed" drift apart silently — that happened here for two weeks. The version at the bottom of the dropdown is the check: if it doesn't match `setup.py`, the deploy is missing.
+
+<details>
+<summary>What <code>make install</code> does</summary>
+
+```bash
+./venv/bin/python setup.py py2app    # build the bundle → dist/Runway.app
 pkill -x Runway; ditto dist/Runway.app /Applications/Runway.app
 touch /Applications/Runway.app       # required: ditto keeps the old bundle date, so macOS caches the old icon
 open /Applications/Runway.app
 ```
+</details>
 
 Runway is menubar-only (no Dock icon). For autostart, add it as a Login Item (System Settings → General → Login Items).
 
@@ -56,6 +67,7 @@ Runway is menubar-only (no Dock icon). For autostart, add it as a Login Item (Sy
 
 ## Version history
 
+- **V1.3.1** (2026-07-29) — fixed the menubar reading 0% while sessions were running (interrupted requests leave a zero-usage placeholder that was taken at face value); hardened process detection with absolute binary paths, timeouts and a degraded fallback. No v1.3.0 — that number went to an interim build whose "fullest session wins" rule proved a regression and was reverted
 - **V1.2.3** (2026-07-21) — running version now shown in the menu (read from the bundle, so `setup.py` stays the single source); added a `Makefile` (`make install` builds and deploys to `/Applications` in one step) to prevent source/binary drift
 - **V1.2.2** (2026-07-06) — fixed a flicker where open sessions briefly vanished if idle for a few seconds; process liveness is now the sole source of truth for "active"
 - **V1.2.1** (2026-07-06) — active-session detection now cross-checks running claude processes, fixing stale display after restart
