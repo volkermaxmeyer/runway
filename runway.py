@@ -5,7 +5,6 @@ import os
 import glob
 import plistlib
 import subprocess
-import time
 from pathlib import Path
 
 import rumps
@@ -13,21 +12,18 @@ import rumps
 log = logging.getLogger("runway")
 
 PROJECTS_DIR = Path.home() / ".claude" / "projects"
+# Claude Code führt hier pro laufendem Prozess eine Statusdatei <pid>.json mit
+# sessionId, cwd und Name. Sie ist die einzige verlässliche Verbindung von
+# Prozess zu Session-Log — der Prozess selbst hält sein Log nicht offen.
+SESSIONS_DIR = Path.home() / ".claude" / "sessions"
 POLL_INTERVAL = 15
-# Reiner Scan-Filter, keine Aktiv-Entscheidung: ob eine Session aktiv ist, bestimmt
-# allein der Prozess-Check (running_claude_cwds). Das Fenster verhindert nur, dass
-# jede alte Log-Datei im Projects-Ordner mitgelesen wird.
-SCAN_WINDOW_SECONDS = 24 * 60 * 60
-
 THRESHOLD_YELLOW = 60
 THRESHOLD_RED = 80
 
-# Absolute Pfade: py2app-Bundles erben keinen verlässlichen PATH, ein blankes
-# "ps"/"lsof" wäre dort nicht auffindbar.
+# Absoluter Pfad: py2app-Bundles erben keinen verlässlichen PATH, ein blankes
+# "ps" wäre dort nicht auffindbar.
 PS_BIN = "/bin/ps"
-LSOF_BIN = "/usr/sbin/lsof"
 SUBPROCESS_TIMEOUT = 5
-FALLBACK_WINDOW_SECONDS = 10 * 60
 
 DEFAULT_CONTEXT_WINDOW = 200_000
 CONTEXT_WINDOWS = [
@@ -38,7 +34,7 @@ CONTEXT_WINDOWS = [
     ("mythos", 1_000_000),
 ]
 
-HEAD_BYTES = 65_536   # Dateianfang: hier steht cwd/isSidechain
+HEAD_BYTES = 65_536   # Dateianfang: hier steht isSidechain
 TAIL_BYTES = 262_144  # Dateiende: hier steht die letzte usage-Zeile
 
 # Platzhalter-Nachricht, die Claude Code bei Unterbrechungen/Fehlern anhängt.
@@ -64,7 +60,8 @@ def parse_lines(chunk):
 
 
 def read_session(path):
-    """Liest Projektname, Modell und letzte usage einer Session-Datei."""
+    """Füllstand einer Session-Datei. Identität und Name liefert die Statusdatei;
+    hier zählt nur noch die letzte echte usage. None = kein verwertbarer Turn."""
     size = os.path.getsize(path)
     with open(path, "rb") as f:
         head = f.read(HEAD_BYTES)
@@ -76,14 +73,9 @@ def read_session(path):
             f.seek(0)
             tail = f.read()
 
-    cwd = None
     for data in parse_lines(head.decode("utf-8", errors="replace")):
         if data.get("isSidechain"):
-            return None
-        if cwd is None and data.get("cwd"):
-            cwd = data["cwd"]
-    if cwd is None:
-        return None
+            return None  # Subagenten-Log; der Glob hält sie schon fern, doppelt hält
 
     usage = None
     model = None
@@ -107,114 +99,117 @@ def read_session(path):
     window = context_window_for(model)
     pct = min(int(total / window * 100), 100)
     return {
-        "path": path,
-        "project": Path(cwd).name or cwd,
-        "project_cwd": cwd,
         "pct": pct,
         "total": total,
         "window": window,
     }
 
 
-def running_claude_pids():
-    """PIDs aller laufenden `claude`-Prozesse; None, wenn `ps` nicht auswertbar war."""
+def read_status_files():
+    """Statusdateien aller registrierten Claude-Code-Prozesse.
+
+    Reine Registrierung, kein Lebenszeichen: Claude Code räumt tote Dateien erst
+    beim Start der nächsten Session auf. Wer hier steht, muss gegen die laufenden
+    Prozesse geprüft werden."""
+    sessions = []
+    for path in glob.glob(str(SESSIONS_DIR / "*.json")):
+        try:
+            with open(path, "r") as f:
+                sessions.append(json.load(f))
+        except (OSError, ValueError):
+            continue  # halb geschriebene Datei: Claude Code schreibt ohne temp+rename
+    return sessions
+
+
+def session_log_path(session_id):
+    """Logdatei zu einer sessionId. Bewusst gesucht statt aus dem cwd berechnet:
+    Claude Code kodiert Ordnernamen über UTF-16-Einheiten, Python über
+    Code-Points — bei Emoji-Pfaden weichen die Ergebnisse ab. Ein `*` statt `**`
+    hält Subagenten-Logs (<projekt>/<sid>/subagents/) strukturell draußen."""
+    hits = glob.glob(str(PROJECTS_DIR / "*" / f"{session_id}.jsonl"))
+    return hits[0] if hits else None
+
+
+def running_claude_procs():
+    """{pid: Startzeit} aller laufenden `claude`-Prozesse; None, wenn `ps` nicht
+    auswertbar war. LC_ALL=C und TZ=UTC sind Pflicht, nicht Kosmetik: genau in
+    diesem Format schreibt Claude Code `procStart` in die Statusdatei."""
+    env = dict(os.environ, LC_ALL="C", TZ="UTC")
     try:
         out = subprocess.check_output(
-            [PS_BIN, "-Ao", "pid=,comm="], text=True, stderr=subprocess.DEVNULL,
-            timeout=SUBPROCESS_TIMEOUT,
+            [PS_BIN, "-Ao", "pid=,lstart=,comm="], text=True,
+            stderr=subprocess.DEVNULL, timeout=SUBPROCESS_TIMEOUT, env=env,
         )
     except (OSError, subprocess.SubprocessError):
         # Bewusst nicht `except Exception`: Programmierfehler sollen durchschlagen.
         return None
-    pids = []
+    procs = {}
     for line in out.splitlines():
-        parts = line.split(None, 1)
-        if len(parts) == 2 and parts[1].strip() == "claude":
-            pids.append(parts[0].strip())
-    return pids
-
-
-def running_claude_cwds():
-    """cwd's aller laufenden `claude`-Prozesse (leeres Set, wenn keiner läuft).
-    None, wenn die Prozess-Erkennung selbst nicht möglich war."""
-    pids = running_claude_pids()
-    if pids is None:
-        return None
-    cwds = set()
-    for pid in pids:
-        try:
-            out = subprocess.check_output(
-                [LSOF_BIN, "-a", "-p", pid, "-d", "cwd", "-Fn"],
-                text=True, stderr=subprocess.DEVNULL,
-                timeout=SUBPROCESS_TIMEOUT,
-            )
-        except subprocess.CalledProcessError:
-            # Muss VOR dem breiteren except stehen (Subklasse von SubprocessError).
-            # Asymmetrie zu `ps` ist Absicht: bei lsof ist Exit≠0 Normalbetrieb —
-            # der PID war zwischenzeitlich beendet → überspringen. Bei ps ist
-            # Exit≠0 abnormal → None.
-            continue
-        except (OSError, subprocess.SubprocessError):
-            return None
-        for line in out.splitlines():
-            if line.startswith("n"):
-                cwds.add(line[1:])
-    return cwds
+        parts = line.split()
+        # pid + 5 Felder Startzeit ("Wed Jul 29 20:05:49 2026") + comm
+        if len(parts) >= 7 and " ".join(parts[6:]) == "claude":
+            procs[parts[0]] = " ".join(parts[1:6])
+    return procs
 
 
 def find_active_sessions():
-    active_cwds = running_claude_cwds()
-    degraded = active_cwds is None
+    """Eine Zeile pro laufender Session — auch bei mehreren im selben Ordner.
+
+    Die Statusdateien liefern Identität (sessionId, Name, cwd), die Prozessliste
+    das Lebenszeichen, das Log nur noch den Füllstand. Eine Quelle pro Frage."""
+    procs = running_claude_procs()
+    degraded = procs is None
     if degraded:
-        log.warning(
-            "Prozess-Erkennung fehlgeschlagen — Fallback auf mtime-Fenster (%ss)",
-            FALLBACK_WINDOW_SECONDS,
-        )
-    elif not active_cwds:
-        return []
+        # Ohne Prozessliste bleibt nur die Registrierung — die kann Karteileichen
+        # enthalten. Lieber eine tote Session zu viel als gar keine Anzeige.
+        log.warning("Prozess-Erkennung fehlgeschlagen — Statusdateien ungeprüft")
 
-    # Im Degraded-Modus wechselt das mtime-Fenster seine Rolle: vom reinen
-    # Scan-Filter zur Aktiv-Entscheidung. Genau diese Vermischung war die Wurzel
-    # zweier früherer Bugs — sie ist NUR hier akzeptabel, weil die Alternative
-    # (gar nichts anzeigen, obwohl Sessions laufen) schlechter ist. Nicht als
-    # Vorbild für den Normalpfad nehmen.
-    scan_cutoff = time.time() - (
-        FALLBACK_WINDOW_SECONDS if degraded else SCAN_WINDOW_SECONDS
-    )
-    # cwd -> (mtime, session). Mehrere Terminals können im selben Ordner laufen;
-    # angezeigt wird die zuletzt beschriebene Session. Die vollste zu wählen wäre
-    # verlockend, ist aber falsch: die Prozess-Erkennung kennt nur Ordner, keine
-    # Dateien (claude hält seine .jsonl nicht offen). Eine längst beendete, vollere
-    # Session würde die laufende verdrängen und nach /clear 24 h lang einen
-    # falschen Wert festhalten — die mtime-Regel heilt sich nach einem Turn selbst.
-    latest_by_cwd = {}
-    for path in glob.glob(str(PROJECTS_DIR / "**" / "*.jsonl"), recursive=True):
-        try:
-            mtime = os.path.getmtime(path)
-            if mtime < scan_cutoff:
-                continue
-            session = read_session(path)
-        except OSError:
+    sessions = []
+    for st in read_status_files():
+        if st.get("kind", "interactive") != "interactive":
+            continue  # bg/daemon/daemon-worker gehören nicht ins Dropdown
+        sid = st.get("sessionId")
+        pid = st.get("pid")
+        if not sid or pid is None:
             continue
-        if not session or (not degraded and session["project_cwd"] not in active_cwds):
-            continue
-        cwd = session["project_cwd"]
-        if cwd not in latest_by_cwd or mtime > latest_by_cwd[cwd][0]:
-            latest_by_cwd[cwd] = (mtime, session)
+        if not degraded:
+            proc_start = procs.get(str(pid))
+            if proc_start is None:
+                continue  # Prozess beendet, Statusdatei noch nicht aufgeräumt
+            if st.get("procStart") and st["procStart"] != proc_start:
+                continue  # PID neu vergeben — die Datei gehört einem Toten
+        path = st.get("logPath") or session_log_path(sid)
+        data = read_session(path) if path else None
+        sessions.append({
+            "sid": sid,
+            # Claude Codes eigener Name unterscheidet Sessions im selben Ordner.
+            "name": st.get("name") or Path(st.get("cwd", "")).name or sid[:8],
+            # pct None = läuft, hat aber noch keinen echten Turn (frisch oder /clear).
+            "pct": data["pct"] if data else None,
+            "total": data["total"] if data else None,
+            "window": data["window"] if data else None,
+            "degraded": degraded,
+        })
 
-    sessions = [s for _, s in latest_by_cwd.values()]
-    for s in sessions:
-        s["degraded"] = degraded
-    sessions.sort(key=lambda s: s["pct"], reverse=True)
+    sessions.sort(key=lambda s: (s["pct"] is not None, s["pct"] or 0), reverse=True)
     return sessions
 
 
 def icon_for(pct):
+    if pct is None:
+        return "○"  # läuft, aber noch kein echter Turn
     if pct >= THRESHOLD_RED:
         return "🔴"
     if pct >= THRESHOLD_YELLOW:
         return "🟡"
     return "●"
+
+
+def menu_label(s):
+    if s["pct"] is None:
+        return f"{icon_for(None)} {s['name']} — noch leer"
+    return (f"{icon_for(s['pct'])} {s['name']} — {s['pct']}% "
+            f"({fmt(s['total'])} / {fmt(s['window'])})")
 
 
 def fmt(n):
@@ -251,16 +246,10 @@ class Runway(rumps.App):
 
         top = sessions[0]
         count = f" · {len(sessions)}" if len(sessions) > 1 else ""
-        self.title = f"{icon_for(top['pct'])} {top['pct']}%{count}"
+        value = "--" if top["pct"] is None else f"{top['pct']}%"
+        self.title = f"{icon_for(top['pct'])} {value}{count}"
 
-        items = []
-        for s in sessions:
-            label = (
-                f"{icon_for(s['pct'])} {s['project']} — {s['pct']}% "
-                f"({fmt(s['total'])} / {fmt(s['window'])})"
-            )
-            items.append(rumps.MenuItem(label))
-        self._rebuild_menu(items)
+        self._rebuild_menu([rumps.MenuItem(menu_label(s)) for s in sessions])
         self._notify(sessions)
 
     def _rebuild_menu(self, items):
@@ -279,26 +268,28 @@ class Runway(rumps.App):
         if any(s.get("degraded") for s in sessions):
             return
 
-        active_paths = {s["path"] for s in sessions}
-        for path in list(self._thresholds):
-            if path not in active_paths:
-                del self._thresholds[path]
+        active_sids = {s["sid"] for s in sessions}
+        for sid in list(self._thresholds):
+            if sid not in active_sids:
+                del self._thresholds[sid]
 
         for s in sessions:
-            last = self._thresholds.get(s["path"])
+            if s["pct"] is None:
+                continue  # noch nichts zu melden
+            last = self._thresholds.get(s["sid"])
             if s["pct"] >= THRESHOLD_RED and last != THRESHOLD_RED:
-                self._thresholds[s["path"]] = THRESHOLD_RED
+                self._thresholds[s["sid"]] = THRESHOLD_RED
                 rumps.notification(
-                    "Runway", s["project"],
+                    "Runway", s["name"],
                     f"Kontext bei {s['pct']}% — /clear empfohlen", sound=False,
                 )
             elif THRESHOLD_YELLOW <= s["pct"] < THRESHOLD_RED and last is None:
-                self._thresholds[s["path"]] = THRESHOLD_YELLOW
+                self._thresholds[s["sid"]] = THRESHOLD_YELLOW
                 rumps.notification(
-                    "Runway", s["project"], f"Kontext bei {s['pct']}%", sound=False,
+                    "Runway", s["name"], f"Kontext bei {s['pct']}%", sound=False,
                 )
             elif s["pct"] < THRESHOLD_YELLOW and last is not None:
-                del self._thresholds[s["path"]]
+                del self._thresholds[s["sid"]]
 
 
 if __name__ == "__main__":

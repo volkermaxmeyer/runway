@@ -4,8 +4,8 @@ macOS menubar app: shows the context fill level of all active Claude Code sessio
 
 ## Structure
 
-- `runway.py` — the whole app (single file, rumps). Deliberately not split into modules: at ~230 lines that would be structure for its own sake.
-- `test_runway.py` — pytest regression net over the GUI-free logic (50 tests). The outside world (`PROJECTS_DIR`, `running_claude_cwds`, `subprocess`) is replaced via monkeypatch, so `runway.py` needs no dependency injection. Fixtures are synthetic and inline — never commit real session logs, they leak local paths and project names into a public repo.
+- `runway.py` — the whole app (single file, rumps). Deliberately not split into modules: at ~300 lines that would be structure for its own sake.
+- `test_runway.py` — pytest regression net over the GUI-free logic (54 tests). The outside world (`SESSIONS_DIR`, `PROJECTS_DIR`, `running_claude_procs`, `subprocess`) is replaced via monkeypatch, so `runway.py` needs no dependency injection. An autouse fixture points **both** read directories at `tmp_path` — without it the suite would silently read the developer's real sessions and pass or fail depending on the machine. Fixtures are synthetic and inline — never commit real session logs, they leak local paths and project names into a public repo.
 - `setup.py` — py2app configuration; **the single source of truth for the version number**
 - `Makefile` — `make install` / `make test` / `make run` / `make icon`
 - `make_icon.py` — generates `icon.icns` from `icon_source.png` (sneaker motif, via pillow)
@@ -22,6 +22,15 @@ make install     # build + deploy to /Applications + restart, in one step
 **Commit ≠ deploy.** The installed `.app` is a frozen snapshot with no link to the source; every commit after it creates silent drift and nothing warns you. This repo shipped an old binary for two weeks that way. After a behaviour change: bump the version in `setup.py`, run `make install`, then check the version line at the bottom of the dropdown — if it doesn't match, the deploy is missing.
 
 `build/` and `dist/` are throwaway artifacts (in .gitignore).
+
+## Two Claude Code internals this depends on
+
+Both are undocumented and could change in any release. That is accepted deliberately — there is no public API for either — but it is the first thing to check when Runway goes quiet.
+
+- `~/.claude/sessions/<pid>.json` — one file per running process, holding `sessionId`, `cwd`, `kind` and a derived `name`. It is a **registration, not a heartbeat**: `updatedAt` only moves on status changes (measured 83 minutes stale on a live idle session), and dead entries are cleaned up when the *next* session starts, not by a daemon. Never treat file presence as "running"; always cross-check `ps`.
+- `~/.claude/projects/<encoded-cwd>/<sessionId>.jsonl` — the session log, read for the usage block only.
+
+Do **not** rebuild the log path from `cwd`. The encoding rule (`[^A-Za-z0-9] → -`) is applied by Claude Code over UTF-16 code units and by Python over code points; a path containing an emoji outside the BMP yields two dashes there and one here. Verified: it matches for 12 of 19 project folders on this machine and silently misses the rest. Search for `<sessionId>.jsonl` instead.
 
 ## Maintenance
 
@@ -43,5 +52,7 @@ Runway is written with Claude Code. Two habits did most of the work, and both ar
 The payoff wasn't where it was expected. The architect caught a flaw in the plan itself — the proposed `timeout=5` would have made the freeze *worse*, because continuing with the remaining PIDs after a timeout adds up to the entire poll interval. And the reviewer's real find sat outside the assignment: a change made an hour earlier, already deployed, that looked like an improvement and was a regression. Fresh context is what made that visible; the author couldn't see it, having just argued themselves into it.
 
 The reviewer's evidence came from **mutation testing** — deliberately breaking a production line and checking whether a test actually goes red. 21 mutations, 18 caught, one genuine gap closed (a constant that no test pinned down), two provably equivalent. That is the difference between "the tests pass" and "the tests would notice".
+
+**Run the three lenses over a plan, not just over a diff.** For v1.4.0 the same split was applied *before* any code existed: architect, implementer and reviewer each examined the proposed design in parallel, with fresh context. It paid off three times over. The design contradicted itself — "drop `lsof`" and "fall back to today's logic" cannot both be true — and nobody had noticed while writing it. The implementer, asked only "where would you stumble", simulated the design against real data and found that one of three running sessions would vanish. And the reviewer, told to attack the premise rather than confirm it, went and read Claude Code's own binary: that is where the `LC_ALL=C TZ=UTC` requirement came from, along with the fact that stale status files are designed behaviour rather than an anomaly. A naive local-time comparison would have left the menubar permanently empty — a bug that ships silently and is miserable to diagnose.
 
 **Corollary, learned the hard way:** when fixing a bug, fix the cause and nothing else. The 0% bug came entirely from the `<synthetic>` parsing. A neighbouring rule got "improved" in the same pass, and that addition — not the fix — was the only regression of the day.

@@ -9,27 +9,30 @@ When you run several Claude Code sessions, you can't see how close any of them i
 ## What it looks like
 
 - The menubar shows the **fullest** active session; with several open, it appends the count — e.g. `🟡 72% · 3` (that's the max, not a sum).
-- Clicking opens a dropdown with every active session: project name, percent, absolute token count.
+- Clicking opens a dropdown with **one line per running session**, including several in the same folder: session name, percent, absolute token count.
+- A session that is running but hasn't produced a turn yet (freshly started, or just after `/clear`) shows as `○ … — noch leer` instead of disappearing.
 - Sessions disappear as soon as their `claude` process exits — not on a timer.
 
 ## How it works
 
-- Reads `~/.claude/projects/**/*.jsonl` (Claude Code session logs), polling every 15s.
-- A session counts as active if a `claude` process is running in its working directory (`ps` + `lsof -d cwd`). Liveness is decided by the process, never by a timestamp — an open session that sits idle mid-answer must not vanish. The 24h file window only skips obviously old logs before parsing, for speed.
-- One line per working directory: the most recently written log wins. Process detection resolves folders, not individual files, so several terminals in the same folder collapse into one entry.
-- Subagent logs are skipped.
+- Claude Code registers every running process in `~/.claude/sessions/<pid>.json` — with its `sessionId`, working directory and a derived name. Runway reads that: identity comes from the status file, liveness from the process list, and the session log is asked only how full it is. One source per question.
+- Polls every 15s. Liveness is `ps` — the status file is a registration, not a heartbeat: its timestamp only moves on status changes, and Claude Code cleans up dead entries when the *next* session starts, not on a timer.
+- Two guards against a stale entry: the process must still be a `claude`, and its start time must match the `procStart` recorded in the status file (a recycled PID would otherwise resurrect a finished session). Both `ps` and Claude Code report that timestamp in `LC_ALL=C TZ=UTC`, so Runway asks in the same format.
+- The log file is found by searching `~/.claude/projects/*/<sessionId>.jsonl`, never by rebuilding the path from the working directory: Claude Code encodes folder names over UTF-16 units and Python over code points, so paths containing emoji would silently resolve differently. The single `*` also keeps subagent logs, which live one level deeper, structurally out.
+- Only `kind: "interactive"` sessions are shown — background and daemon processes don't belong in the dropdown.
 - Context = `input_tokens + cache_creation_input_tokens + cache_read_input_tokens` from the last real assistant turn. Interrupted requests leave a `<synthetic>` placeholder carrying an all-zero usage block; those are ignored, otherwise a full session would read as 0%.
-- If process detection itself fails (missing binary, timeout), Runway falls back to a 10-minute file window and logs a warning to stderr. It shows sessions in that mode but stays silent — it can't tell which folder is really running.
+- If `ps` itself fails, Runway shows the registered sessions unchecked, logs a warning to stderr and stays silent — better one stale line than a blank menubar. If `~/.claude/sessions/` is missing entirely, the menubar shows `● --` plus a warning: loud, not silently wrong.
 - Context window per model: Opus / Sonnet / Fable / Mythos → 1M, Haiku → 200K, unknown → 200K (conservative).
-- The project name comes from the `cwd` field in the session log.
-- Notifications fire once per threshold crossing (60% yellow, 80% red), tracked per session.
+- Notifications fire once per threshold crossing (60% yellow, 80% red), tracked per session id.
 - **First run:** on the first warning, macOS asks for notification permission for Runway — allow it, or the warnings won't come through.
 
-It only reads the start of each log (for `cwd`) and the end (for the latest usage) rather than whole files, so it stays cheap even with large sessions.
+It reads only the start of each log (to skip subagent logs) and the end (for the latest usage) rather than whole files, so it stays cheap even with large sessions.
 
 ## Requirements
 
-macOS. Python 3. There's no prebuilt binary — you build the app bundle from source (below).
+macOS. Python 3. Claude Code **2.1.x or newer** — Runway reads `~/.claude/sessions/`, which older versions don't write. That directory is Claude Code's own internal bookkeeping, not a public API; if a future version changes it, Runway shows `● --` and says so in the log rather than showing something wrong.
+
+There's no prebuilt binary — you build the app bundle from source (below).
 
 ## Build & install
 
@@ -67,6 +70,7 @@ Runway is menubar-only (no Dock icon). For autostart, add it as a Login Item (Sy
 
 ## Version history
 
+- **V1.4.0** (2026-07-29) — **one line per session instead of one per folder.** Several terminals in the same directory are now listed individually, using the session names Claude Code derives. Runway resolves sessions via `~/.claude/sessions/<pid>.json` instead of inferring them from `lsof` and log timestamps, which removes the folder collapsing, the 24h scan window and a whole class of stale-session display bugs. A running session without a turn yet stays visible as "noch leer". Roughly 3× faster per poll
 - **V1.3.1** (2026-07-29) — fixed the menubar reading 0% while sessions were running (interrupted requests leave a zero-usage placeholder that was taken at face value); hardened process detection with absolute binary paths, timeouts and a degraded fallback. No v1.3.0 — that number went to an interim build whose "fullest session wins" rule proved a regression and was reverted
 - **V1.2.3** (2026-07-21) — running version now shown in the menu (read from the bundle, so `setup.py` stays the single source); added a `Makefile` (`make install` builds and deploys to `/Applications` in one step) to prevent source/binary drift
 - **V1.2.2** (2026-07-06) — fixed a flicker where open sessions briefly vanished if idle for a few seconds; process liveness is now the sole source of truth for "active"

@@ -87,8 +87,6 @@ def test_read_session_normal(tmp_path):
                "cache_read_input_tokens": 100_000},
         model="claude-opus-4-8"))
     s = runway.read_session(str(p))
-    assert s["project"] == "project"
-    assert s["project_cwd"] == "/Users/test/project"
     assert s["total"] == 500_000
     assert s["window"] == 1_000_000
     assert s["pct"] == 50
@@ -109,14 +107,6 @@ def test_read_session_sidechain_returns_none(tmp_path):
 def test_read_session_no_usage_returns_none(tmp_path):
     p = tmp_path / "s.jsonl"
     p.write_text(make_session(cwd="/x", usage=None))
-    assert runway.read_session(str(p)) is None
-
-
-def test_read_session_no_cwd_returns_none(tmp_path):
-    p = tmp_path / "s.jsonl"
-    p.write_text(
-        json.dumps({"foo": "bar"}) + "\n"
-        + json.dumps({"message": {"usage": {"input_tokens": 1}, "model": "opus"}}) + "\n")
     assert runway.read_session(str(p)) is None
 
 
@@ -160,160 +150,41 @@ def test_read_session_head_tail_split(tmp_path, monkeypatch):
     p = tmp_path / "big.jsonl"
     p.write_text(head_line + "\n" + filler + "\n" + tail_line + "\n")
     assert p.stat().st_size > 60 + 120
-    s = runway.read_session(str(p))
-    assert s["project_cwd"] == "/big/proj"
-    assert s["total"] == 250_000
+    assert runway.read_session(str(p))["total"] == 250_000
 
 
 # --- find_active_sessions ---
 
-def test_find_active_no_running_processes(tmp_path, monkeypatch):
-    monkeypatch.setattr(runway, "PROJECTS_DIR", tmp_path)
-    monkeypatch.setattr(runway, "running_claude_cwds", lambda: set())
-    write_active(tmp_path, "a.jsonl", "/proj/a", 500_000, time.time())
-    assert runway.find_active_sessions() == []
-
-
-def test_find_active_includes_matching_cwd(tmp_path, monkeypatch):
-    monkeypatch.setattr(runway, "PROJECTS_DIR", tmp_path)
-    monkeypatch.setattr(runway, "running_claude_cwds", lambda: {"/proj/a"})
-    write_active(tmp_path, "a.jsonl", "/proj/a", 500_000, time.time())
-    result = runway.find_active_sessions()
-    assert len(result) == 1
-    assert result[0]["project"] == "a"
-
-
-def test_find_active_excludes_nonmatching_cwd(tmp_path, monkeypatch):
-    monkeypatch.setattr(runway, "PROJECTS_DIR", tmp_path)
-    monkeypatch.setattr(runway, "running_claude_cwds", lambda: {"/proj/other"})
-    write_active(tmp_path, "a.jsonl", "/proj/a", 500_000, time.time())
-    assert runway.find_active_sessions() == []
-
-
-def test_find_active_dedups_by_cwd_to_one_entry(tmp_path, monkeypatch):
-    monkeypatch.setattr(runway, "PROJECTS_DIR", tmp_path)
-    monkeypatch.setattr(runway, "running_claude_cwds", lambda: {"/proj/a"})
-    now = time.time()
-    write_active(tmp_path, "old.jsonl", "/proj/a", 100_000, now - 100)
-    write_active(tmp_path, "new.jsonl", "/proj/a", 200_000, now - 10)
-    result = runway.find_active_sessions()
-    assert len(result) == 1
-    assert result[0]["total"] == 200_000
-
-
-def test_find_active_prefers_newer_file_when_totals_equal(tmp_path, monkeypatch):
-    monkeypatch.setattr(runway, "PROJECTS_DIR", tmp_path)
-    monkeypatch.setattr(runway, "running_claude_cwds", lambda: {"/proj/a"})
-    now = time.time()
-    write_active(tmp_path, "old.jsonl", "/proj/a", 300_000, now - 100)
-    p_new = write_active(tmp_path, "new.jsonl", "/proj/a", 300_000, now - 10)
-    result = runway.find_active_sessions()
-    assert len(result) == 1
-    assert result[0]["path"] == str(p_new)
-
-
-def test_find_active_dedups_by_cwd_keeps_newest_not_fullest(tmp_path, monkeypatch):
-    # Die vollste Session zu wählen wäre verlockend, ist aber falsch: die
-    # Prozess-Erkennung kennt nur Ordner, keine Dateien. Eine längst beendete,
-    # vollere Session würde sonst die laufende verdrängen — und nach /clear
-    # 24 h lang einen falschen Wert festhalten.
-    monkeypatch.setattr(runway, "PROJECTS_DIR", tmp_path)
-    monkeypatch.setattr(runway, "running_claude_cwds", lambda: {"/proj/a"})
-    now = time.time()
-    write_active(tmp_path, "voll-aber-tot.jsonl", "/proj/a", 500_000, now - 3600)
-    write_active(tmp_path, "frisch.jsonl", "/proj/a", 20_000, now - 10)
-    result = runway.find_active_sessions()
-    assert len(result) == 1
-    assert result[0]["total"] == 20_000
-
-
-def test_find_active_excludes_files_older_than_scan_window(tmp_path, monkeypatch):
-    monkeypatch.setattr(runway, "PROJECTS_DIR", tmp_path)
-    monkeypatch.setattr(runway, "running_claude_cwds", lambda: {"/proj/a"})
-    old = time.time() - runway.SCAN_WINDOW_SECONDS - 3600
-    write_active(tmp_path, "a.jsonl", "/proj/a", 500_000, old)
-    assert runway.find_active_sessions() == []
-
-
-def test_find_active_sorts_by_pct_desc(tmp_path, monkeypatch):
-    monkeypatch.setattr(runway, "PROJECTS_DIR", tmp_path)
-    monkeypatch.setattr(runway, "running_claude_cwds", lambda: {"/proj/a", "/proj/b"})
-    now = time.time()
-    write_active(tmp_path, "a.jsonl", "/proj/a", 800_000, now)   # 80 %
-    write_active(tmp_path, "b.jsonl", "/proj/b", 200_000, now)   # 20 %
-    result = runway.find_active_sessions()
-    assert [s["project"] for s in result] == ["a", "b"]
-
 
 # --- find_active_sessions: Degraded-Fallback ---
-
-def test_find_active_falls_back_to_mtime_window_on_detection_error(tmp_path, monkeypatch):
-    monkeypatch.setattr(runway, "PROJECTS_DIR", tmp_path)
-    monkeypatch.setattr(runway, "running_claude_cwds", lambda: None)
-    write_active(tmp_path, "a.jsonl", "/proj/x", 500_000, time.time())
-    result = runway.find_active_sessions()
-    assert len(result) == 1
-    assert result[0]["project"] == "x"
-
-
-def test_find_active_fallback_excludes_files_older_than_ten_minutes(tmp_path, monkeypatch):
-    monkeypatch.setattr(runway, "PROJECTS_DIR", tmp_path)
-    monkeypatch.setattr(runway, "running_claude_cwds", lambda: None)
-    old = time.time() - runway.FALLBACK_WINDOW_SECONDS - 60
-    write_active(tmp_path, "a.jsonl", "/proj/x", 500_000, old)
-    assert runway.find_active_sessions() == []
-
-
-def test_find_active_empty_set_is_not_a_fallback(tmp_path, monkeypatch):
-    # Kein laufender Prozess ist eine Aussage, kein Fehler — nichts anzeigen.
-    monkeypatch.setattr(runway, "PROJECTS_DIR", tmp_path)
-    monkeypatch.setattr(runway, "running_claude_cwds", lambda: set())
-    write_active(tmp_path, "a.jsonl", "/proj/x", 500_000, time.time())
-    assert runway.find_active_sessions() == []
-
-
-def test_find_active_fallback_keeps_newest_per_cwd(tmp_path, monkeypatch):
-    monkeypatch.setattr(runway, "PROJECTS_DIR", tmp_path)
-    monkeypatch.setattr(runway, "running_claude_cwds", lambda: None)
-    now = time.time()
-    write_active(tmp_path, "voll.jsonl", "/proj/x", 500_000, now - 60)
-    write_active(tmp_path, "frisch.jsonl", "/proj/x", 20_000, now)
-    result = runway.find_active_sessions()
-    assert len(result) == 1
-    assert result[0]["total"] == 20_000
-
-
-def test_find_active_fallback_logs_warning(tmp_path, monkeypatch, caplog):
-    monkeypatch.setattr(runway, "PROJECTS_DIR", tmp_path)
-    write_active(tmp_path, "a.jsonl", "/proj/x", 500_000, time.time())
-
-    monkeypatch.setattr(runway, "running_claude_cwds", lambda: None)
-    with caplog.at_level(logging.WARNING, logger="runway"):
-        runway.find_active_sessions()
-    assert [r for r in caplog.records if r.levelno == logging.WARNING]
-
-    caplog.clear()
-    monkeypatch.setattr(runway, "running_claude_cwds", lambda: set())
-    with caplog.at_level(logging.WARNING, logger="runway"):
-        runway.find_active_sessions()
-    assert caplog.records == []
 
 
 # --- running_claude_pids ---
 
-def test_running_claude_pids_matches_comm_exactly(monkeypatch):
+def test_running_claude_procs_matches_comm_exactly(monkeypatch):
     # Exact-Match festzurren: weder startswith noch Substring darf hier greifen.
     out = (
-        " 100 claude\n"
-        " 101 claude-helper\n"
-        " 102 node\n"
-        " 103 /Applications/Claude.app/Contents/Helpers/chrome-native-host\n"
+        " 100 Wed Jul 29 20:05:49 2026 claude\n"
+        " 101 Wed Jul 29 20:05:49 2026 claude-helper\n"
+        " 102 Wed Jul 29 20:05:49 2026 node\n"
+        " 103 Wed Jul 29 20:05:49 2026 /Applications/Claude.app/Contents/Helpers/x\n"
     )
     monkeypatch.setattr(runway.subprocess, "check_output", lambda *a, **k: out)
-    assert runway.running_claude_pids() == ["100"]
+    assert runway.running_claude_procs() == {"100": "Wed Jul 29 20:05:49 2026"}
 
 
-def test_running_claude_pids_uses_absolute_binary_with_timeout(monkeypatch):
+def test_running_claude_procs_asks_ps_in_utc_c_locale(monkeypatch):
+    # procStart in der Statusdatei ist UTC/C-Locale. Fragt Runway das System
+    # in Lokalzeit, passt der Vergleich nie und die Menubar bliebe leer.
+    calls = []
+    monkeypatch.setattr(runway.subprocess, "check_output",
+                        lambda *a, **k: calls.append((a, k)) or "")
+    runway.running_claude_procs()
+    env = calls[0][1]["env"]
+    assert env["LC_ALL"] == "C" and env["TZ"] == "UTC"
+
+
+def test_running_claude_procs_uses_absolute_binary_with_timeout(monkeypatch):
     calls = []
 
     def fake(*args, **kwargs):
@@ -321,115 +192,37 @@ def test_running_claude_pids_uses_absolute_binary_with_timeout(monkeypatch):
         return " 100 claude\n"
 
     monkeypatch.setattr(runway.subprocess, "check_output", fake)
-    runway.running_claude_pids()
+    runway.running_claude_procs()
     args, kwargs = calls[0]
     assert args[0][0] == "/bin/ps"
     assert kwargs["timeout"] == runway.SUBPROCESS_TIMEOUT
 
 
-def test_running_claude_pids_returns_none_on_missing_ps(monkeypatch):
+def test_running_claude_procs_returns_none_on_missing_ps(monkeypatch):
     def fake(*args, **kwargs):
         raise FileNotFoundError(2, "No such file or directory: '/bin/ps'")
 
     monkeypatch.setattr(runway.subprocess, "check_output", fake)
-    assert runway.running_claude_pids() is None
+    assert runway.running_claude_procs() is None
 
 
-def test_running_claude_pids_returns_none_on_ps_timeout(monkeypatch):
+def test_running_claude_procs_returns_none_on_ps_timeout(monkeypatch):
     def fake(*args, **kwargs):
         raise subprocess.TimeoutExpired([runway.PS_BIN], runway.SUBPROCESS_TIMEOUT)
 
     monkeypatch.setattr(runway.subprocess, "check_output", fake)
-    assert runway.running_claude_pids() is None
+    assert runway.running_claude_procs() is None
 
 
-def test_running_claude_pids_returns_none_on_ps_failure(monkeypatch):
+def test_running_claude_procs_returns_none_on_ps_failure(monkeypatch):
     def fake(*args, **kwargs):
         raise subprocess.CalledProcessError(1, [runway.PS_BIN])
 
     monkeypatch.setattr(runway.subprocess, "check_output", fake)
-    assert runway.running_claude_pids() is None
-
-
-def test_running_claude_cwds_uses_absolute_lsof_with_timeout(monkeypatch):
-    calls = []
-
-    def fake(*args, **kwargs):
-        calls.append((args, kwargs))
-        return "n/proj/a\n"
-
-    monkeypatch.setattr(runway, "running_claude_pids", lambda: ["123"])
-    monkeypatch.setattr(runway.subprocess, "check_output", fake)
-    runway.running_claude_cwds()
-    args, kwargs = calls[0]
-    assert args[0][0] == "/usr/sbin/lsof"
-    assert kwargs["timeout"] == runway.SUBPROCESS_TIMEOUT
-
-
-def test_running_claude_cwds_returns_none_when_pids_unavailable(monkeypatch):
-    monkeypatch.setattr(runway, "running_claude_pids", lambda: None)
-    assert runway.running_claude_cwds() is None
-
-
-def test_running_claude_cwds_returns_none_on_missing_lsof(monkeypatch):
-    def fake(*args, **kwargs):
-        raise FileNotFoundError(2, "No such file or directory: '/usr/sbin/lsof'")
-
-    monkeypatch.setattr(runway, "running_claude_pids", lambda: ["123"])
-    monkeypatch.setattr(runway.subprocess, "check_output", fake)
-    assert runway.running_claude_cwds() is None
-
-
-def test_running_claude_cwds_returns_none_on_lsof_timeout_without_trying_further_pids(
-        monkeypatch):
-    calls = []
-
-    def fake(*args, **kwargs):
-        calls.append(args)
-        raise subprocess.TimeoutExpired([runway.LSOF_BIN], runway.SUBPROCESS_TIMEOUT)
-
-    monkeypatch.setattr(runway, "running_claude_pids", lambda: ["123", "456"])
-    monkeypatch.setattr(runway.subprocess, "check_output", fake)
-    assert runway.running_claude_cwds() is None
-    assert len(calls) == 1
-
-
-def test_running_claude_cwds_skips_pid_on_called_process_error(monkeypatch):
-    def fake(cmd, **kwargs):
-        if cmd[3] == "123":
-            raise subprocess.CalledProcessError(1, cmd)
-        return "n/proj/b\n"
-
-    monkeypatch.setattr(runway, "running_claude_pids", lambda: ["123", "456"])
-    monkeypatch.setattr(runway.subprocess, "check_output", fake)
-    assert runway.running_claude_cwds() == {"/proj/b"}
-
-
-def test_running_claude_cwds_returns_empty_set_when_no_pids(monkeypatch):
-    monkeypatch.setattr(runway, "running_claude_pids", lambda: [])
-    assert runway.running_claude_cwds() == set()
+    assert runway.running_claude_procs() is None
 
 
 # --- Degraded-Modus: keine Benachrichtigungen ---
-
-def test_fallback_window_is_ten_minutes():
-    # Nagelt den Wert selbst fest — er ist im Degraded-Modus das Einzige, was
-    # "zeig alles aus 24 h ohne cwd-Filter" verhindert.
-    assert runway.FALLBACK_WINDOW_SECONDS == 600
-
-
-def test_find_active_marks_fallback_sessions_as_degraded(tmp_path, monkeypatch):
-    monkeypatch.setattr(runway, "PROJECTS_DIR", tmp_path)
-    monkeypatch.setattr(runway, "running_claude_cwds", lambda: None)
-    write_active(tmp_path, "a.jsonl", "/proj/x", 500_000, time.time())
-    assert runway.find_active_sessions()[0]["degraded"] is True
-
-
-def test_find_active_normal_sessions_are_not_degraded(tmp_path, monkeypatch):
-    monkeypatch.setattr(runway, "PROJECTS_DIR", tmp_path)
-    monkeypatch.setattr(runway, "running_claude_cwds", lambda: {"/proj/a"})
-    write_active(tmp_path, "a.jsonl", "/proj/a", 500_000, time.time())
-    assert not runway.find_active_sessions()[0].get("degraded")
 
 
 def _notify_stub():
@@ -441,7 +234,7 @@ def test_notify_fires_above_red_threshold(monkeypatch):
     monkeypatch.setattr(runway.rumps, "notification",
                         lambda *a, **k: calls.append(a))
     runway.Runway._notify(_notify_stub(),
-                          [{"path": "/p", "project": "x", "pct": 95}])
+                          [{"sid": "s1", "name": "x", "pct": 95}])
     assert len(calls) == 1
 
 
@@ -452,6 +245,250 @@ def test_notify_stays_silent_in_degraded_mode(monkeypatch):
     monkeypatch.setattr(runway.rumps, "notification",
                         lambda *a, **k: calls.append(a))
     runway.Runway._notify(_notify_stub(),
-                          [{"path": "/p", "project": "x", "pct": 95,
+                          [{"sid": "s1", "name": "x", "pct": 95,
                             "degraded": True}])
     assert calls == []
+
+
+# --- Statusdateien (~/.claude/sessions/<pid>.json) ---
+
+@pytest.fixture(autouse=True)
+def isolate_dirs(tmp_path, monkeypatch):
+    """Schirmt beide gelesenen Verzeichnisse ab, damit kein Test je echte
+    lokale Daten sieht — sonst hinge die Suite am Zustand des Entwicklerrechners."""
+    monkeypatch.setattr(runway, "SESSIONS_DIR", tmp_path / "sessions")
+    monkeypatch.setattr(runway, "PROJECTS_DIR", tmp_path / "projects")
+
+
+def write_status(tmp_path, pid, sid, cwd="/proj/a", name=None,
+                 kind="interactive", proc_start="Wed Jul 29 20:05:49 2026",
+                 **extra):
+    d = tmp_path / "sessions"
+    d.mkdir(exist_ok=True)
+    data = {"pid": pid, "sessionId": sid, "cwd": cwd, "kind": kind,
+            "procStart": proc_start, "name": name or f"proj-{pid}"}
+    data.update(extra)
+    (d / f"{pid}.json").write_text(json.dumps(data))
+
+
+def write_log(tmp_path, sid, total, project="p1", model="claude-opus-4-8"):
+    d = tmp_path / "projects" / project
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / f"{sid}.jsonl"
+    p.write_text(make_turns("/proj/a", [(model, {"input_tokens": total})]))
+    return p
+
+
+def test_read_status_files_parses_all(tmp_path):
+    write_status(tmp_path, 100, "sid-a")
+    write_status(tmp_path, 200, "sid-b")
+    got = {s["pid"]: s["sessionId"] for s in runway.read_status_files()}
+    assert got == {100: "sid-a", 200: "sid-b"}
+
+
+def test_read_status_files_skips_broken_json(tmp_path):
+    write_status(tmp_path, 100, "sid-a")
+    (tmp_path / "sessions" / "999.json").write_text("{ kaputt")
+    assert [s["sessionId"] for s in runway.read_status_files()] == ["sid-a"]
+
+
+def test_read_status_files_missing_dir_returns_empty(tmp_path):
+    assert runway.read_status_files() == []
+
+
+def test_session_log_path_finds_file_in_any_project_dir(tmp_path):
+    write_log(tmp_path, "sid-a", 100_000, project="p1")
+    want = write_log(tmp_path, "sid-b", 200_000, project="p2")
+    assert runway.session_log_path("sid-b") == str(want)
+
+
+def test_session_log_path_returns_none_when_missing(tmp_path):
+    write_log(tmp_path, "sid-a", 100_000)
+    assert runway.session_log_path("sid-unbekannt") is None
+
+
+def test_session_log_path_ignores_subagent_logs(tmp_path):
+    # Subagenten-Logs liegen eine Ebene tiefer unter <projekt>/<sid>/subagents/.
+    # Nagelt das `*` gegen ein versehentliches `**` fest.
+    sub = tmp_path / "projects" / "p1" / "sid-a" / "subagents"
+    sub.mkdir(parents=True)
+    (sub / "sid-a.jsonl").write_text("{}\n")
+    assert runway.session_log_path("sid-a") is None
+
+
+# --- find_active_sessions (neu: pro Session, nicht pro Ordner) ---
+
+PSTART = "Wed Jul 29 20:05:49 2026"
+
+
+def _alive(*pids):
+    return {str(p): PSTART for p in pids}
+
+
+def test_find_active_lists_each_session_in_same_cwd_separately(tmp_path, monkeypatch):
+    # Die Anforderung: drei Terminals im selben Ordner sind drei Sessions.
+    monkeypatch.setattr(runway, "running_claude_procs", lambda: _alive(100, 200))
+    write_status(tmp_path, 100, "sid-a", cwd="/proj/a", name="proj-a-7d")
+    write_status(tmp_path, 200, "sid-b", cwd="/proj/a", name="proj-a-91")
+    write_log(tmp_path, "sid-a", 240_000)
+    write_log(tmp_path, "sid-b", 170_000)
+    got = {s["name"]: s["pct"] for s in runway.find_active_sessions()}
+    assert got == {"proj-a-7d": 24, "proj-a-91": 17}
+
+
+def test_find_active_excludes_dead_pid(tmp_path, monkeypatch):
+    monkeypatch.setattr(runway, "running_claude_procs", lambda: _alive(100))
+    write_status(tmp_path, 100, "sid-a")
+    write_status(tmp_path, 999, "sid-tot")   # Karteileiche: Datei da, Prozess weg
+    write_log(tmp_path, "sid-a", 100_000)
+    write_log(tmp_path, "sid-tot", 900_000)
+    assert [s["sid"] for s in runway.find_active_sessions()] == ["sid-a"]
+
+
+def test_find_active_excludes_recycled_pid(tmp_path, monkeypatch):
+    # PID lebt und heißt claude, ist aber ein anderer Prozess als der,
+    # der die Statusdatei geschrieben hat.
+    monkeypatch.setattr(runway, "running_claude_procs",
+                        lambda: {"100": "Thu Jul 30 08:00:00 2026"})
+    write_status(tmp_path, 100, "sid-a", proc_start=PSTART)
+    write_log(tmp_path, "sid-a", 100_000)
+    assert runway.find_active_sessions() == []
+
+
+def test_find_active_ignores_non_interactive_kinds(tmp_path, monkeypatch):
+    monkeypatch.setattr(runway, "running_claude_procs", lambda: _alive(100, 200))
+    write_status(tmp_path, 100, "sid-a", kind="interactive")
+    write_status(tmp_path, 200, "sid-bg", kind="daemon")
+    write_log(tmp_path, "sid-a", 100_000)
+    write_log(tmp_path, "sid-bg", 100_000)
+    assert [s["sid"] for s in runway.find_active_sessions()] == ["sid-a"]
+
+
+def test_find_active_prefers_explicit_log_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(runway, "running_claude_procs", lambda: _alive(100))
+    other = write_log(tmp_path, "woanders", 400_000, project="p9")
+    write_status(tmp_path, 100, "sid-a", logPath=str(other))
+    write_log(tmp_path, "sid-a", 100_000)
+    assert runway.find_active_sessions()[0]["total"] == 400_000
+
+
+def test_find_active_keeps_session_without_usable_turn(tmp_path, monkeypatch):
+    # Frisch gestartet oder gerade ge-/clear-t: läuft, hat aber noch nichts
+    # gerechnet. Muss sichtbar bleiben, sonst verschwindet ein echtes Terminal.
+    monkeypatch.setattr(runway, "running_claude_procs", lambda: _alive(100))
+    write_status(tmp_path, 100, "sid-leer")
+    d = tmp_path / "projects" / "p1"
+    d.mkdir(parents=True)
+    (d / "sid-leer.jsonl").write_text(
+        make_turns("/proj/a", [("<synthetic>", {"input_tokens": 0})]))
+    result = runway.find_active_sessions()
+    assert len(result) == 1
+    assert result[0]["pct"] is None
+
+
+def test_find_active_keeps_session_without_log_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(runway, "running_claude_procs", lambda: _alive(100))
+    write_status(tmp_path, 100, "sid-ohne-log")
+    result = runway.find_active_sessions()
+    assert len(result) == 1 and result[0]["pct"] is None
+
+
+def test_find_active_sorts_by_pct_desc_with_empty_last(tmp_path, monkeypatch):
+    monkeypatch.setattr(runway, "running_claude_procs", lambda: _alive(100, 200, 300))
+    write_status(tmp_path, 100, "sid-klein", name="klein")
+    write_status(tmp_path, 200, "sid-leer", name="leer")
+    write_status(tmp_path, 300, "sid-gross", name="gross")
+    write_log(tmp_path, "sid-klein", 100_000)
+    write_log(tmp_path, "sid-gross", 800_000)
+    assert [s["name"] for s in runway.find_active_sessions()] == ["gross", "klein", "leer"]
+
+
+def test_find_active_empty_when_no_status_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(runway, "running_claude_procs", lambda: _alive(100))
+    assert runway.find_active_sessions() == []
+
+
+def test_find_active_no_live_process_is_not_a_fallback(tmp_path, monkeypatch):
+    # Leere Prozessliste heißt "keine Session" — nicht "Erkennung kaputt".
+    monkeypatch.setattr(runway, "running_claude_procs", lambda: {})
+    write_status(tmp_path, 100, "sid-a")
+    write_log(tmp_path, "sid-a", 500_000)
+    assert runway.find_active_sessions() == []
+
+
+def test_find_active_shows_all_status_files_when_pid_check_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(runway, "running_claude_procs", lambda: None)
+    write_status(tmp_path, 999, "sid-tot")   # PID lebt nicht — wird trotzdem gezeigt
+    write_log(tmp_path, "sid-tot", 300_000)
+    result = runway.find_active_sessions()
+    assert len(result) == 1
+    assert result[0]["degraded"] is True
+
+
+def test_find_active_normal_sessions_are_not_degraded(tmp_path, monkeypatch):
+    monkeypatch.setattr(runway, "running_claude_procs", lambda: _alive(100))
+    write_status(tmp_path, 100, "sid-a")
+    write_log(tmp_path, "sid-a", 100_000)
+    assert runway.find_active_sessions()[0]["degraded"] is False
+
+
+def test_find_active_logs_warning_when_pid_check_fails(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(runway, "running_claude_procs", lambda: None)
+    write_status(tmp_path, 100, "sid-a")
+    with caplog.at_level(logging.WARNING, logger="runway"):
+        runway.find_active_sessions()
+    assert caplog.records
+
+
+def test_find_active_no_warning_in_normal_mode(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(runway, "running_claude_procs", lambda: _alive(100))
+    write_status(tmp_path, 100, "sid-a")
+    with caplog.at_level(logging.WARNING, logger="runway"):
+        runway.find_active_sessions()
+    assert not caplog.records
+
+
+def test_read_session_without_cwd_still_reports_usage(tmp_path):
+    # Identität kommt jetzt aus der Statusdatei — das Log wird nur noch
+    # gefragt, wie voll es ist.
+    p = tmp_path / "s.jsonl"
+    p.write_text(json.dumps({"foo": "bar"}) + "\n" + json.dumps(
+        {"message": {"usage": {"input_tokens": 250_000}, "model": "claude-opus-4-8"}}) + "\n")
+    assert runway.read_session(str(p))["pct"] == 25
+
+
+# --- Anzeige ---
+
+def test_menu_label_uses_session_name(tmp_path):
+    s = {"name": "proj-a-7d", "pct": 24, "total": 240_000, "window": 1_000_000}
+    assert runway.menu_label(s) == "● proj-a-7d — 24% (240.000 / 1.000.000)"
+
+
+def test_menu_label_for_session_without_pct(tmp_path):
+    s = {"name": "proj-a-7f", "pct": None, "total": None, "window": None}
+    assert runway.menu_label(s) == "○ proj-a-7f — noch leer"
+
+
+def test_notify_skips_sessions_without_pct(monkeypatch):
+    calls = []
+    monkeypatch.setattr(runway.rumps, "notification", lambda *a, **k: calls.append(a))
+    runway.Runway._notify(_notify_stub(), [{"sid": "s1", "name": "x", "pct": None}])
+    assert calls == []
+
+
+def test_notify_tracks_thresholds_per_session_id(monkeypatch):
+    # Zwei Sessions im selben Ordner dürfen sich die Schwelle nicht teilen.
+    calls = []
+    monkeypatch.setattr(runway.rumps, "notification", lambda *a, **k: calls.append(a))
+    stub = _notify_stub()
+    runway.Runway._notify(stub, [{"sid": "s1", "name": "a", "pct": 95},
+                                 {"sid": "s2", "name": "b", "pct": 95}])
+    assert len(calls) == 2
+
+
+def test_find_active_excludes_dead_pid_without_proc_start(tmp_path, monkeypatch):
+    # Ohne procStart in der Statusdatei ist die Prozessliste der einzige Wächter.
+    monkeypatch.setattr(runway, "running_claude_procs", lambda: _alive(100))
+    write_status(tmp_path, 999, "sid-tot", proc_start=None)
+    write_log(tmp_path, "sid-tot", 900_000)
+    assert runway.find_active_sessions() == []
