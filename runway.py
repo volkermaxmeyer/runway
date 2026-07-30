@@ -114,7 +114,7 @@ def read_status_files():
     sessions = []
     for path in glob.glob(str(SESSIONS_DIR / "*.json")):
         try:
-            with open(path, "r") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 sessions.append(json.load(f))
         except (OSError, ValueError):
             continue  # halb geschriebene Datei: Claude Code schreibt ohne temp+rename
