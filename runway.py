@@ -4,6 +4,7 @@ import logging
 import os
 import glob
 import plistlib
+import re
 import subprocess
 from pathlib import Path
 
@@ -24,6 +25,12 @@ THRESHOLD_RED = 80
 # "ps" wäre dort nicht auffindbar.
 PS_BIN = "/bin/ps"
 SUBPROCESS_TIMEOUT = 5
+
+# `ps -Ao pid=,lstart=,comm=` liefert drei Felder fester Ordnung. Die Breite der
+# PID-Spalte richtet sich nach der größten PID des Systems, der Zeitstempel ist
+# dahinter immer genau 24 Zeichen breit (asctime: "Sat Aug  1 08:21:05 2026").
+PS_PID = re.compile(r"\s*(\d+) ")
+LSTART_LEN = 24
 
 DEFAULT_CONTEXT_WINDOW = 200_000
 CONTEXT_WINDOWS = [
@@ -145,10 +152,16 @@ def running_claude_procs():
         return None
     procs = {}
     for line in out.splitlines():
-        parts = line.split()
-        # pid + 5 Felder Startzeit ("Wed Jul 29 20:05:49 2026") + comm
-        if len(parts) >= 7 and " ".join(parts[6:]) == "claude":
-            procs[parts[0]] = " ".join(parts[1:6])
+        head = PS_PID.match(line)
+        if not head:
+            continue
+        rest = line[head.end():]
+        # Als Block schneiden, nicht in Wörter zerlegen: `ps` polstert den Tag
+        # rechtsbündig ("Aug  1") und Claude Code schreibt genau diese Polsterung
+        # in die Statusdatei. Wortweises Zusammensetzen verlöre sie.
+        lstart, comm = rest[:LSTART_LEN], rest[LSTART_LEN:].strip()
+        if comm == "claude":
+            procs[head.group(1)] = lstart
     return procs
 
 

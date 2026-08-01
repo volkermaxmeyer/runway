@@ -173,6 +173,29 @@ def test_running_claude_procs_matches_comm_exactly(monkeypatch):
     assert runway.running_claude_procs() == {"100": "Wed Jul 29 20:05:49 2026"}
 
 
+def test_running_claude_procs_preserves_padded_day(monkeypatch):
+    # `ps` polstert den Tag rechtsbündig auf zwei Stellen und Claude Code schreibt
+    # genau diesen String in die Statusdatei. Wortweises Zerlegen verlöre das
+    # zweite Leerzeichen — der Vergleich in find_active_sessions schlüge dann an
+    # jedem 1.–9. eines Monats für jede Session fehl.
+    out = " 100 Sat Aug  1 08:21:05 2026     claude\n"
+    monkeypatch.setattr(runway.subprocess, "check_output", lambda *a, **k: out)
+    assert runway.running_claude_procs() == {"100": "Sat Aug  1 08:21:05 2026"}
+
+
+def test_running_claude_procs_handles_wide_pid_column(monkeypatch):
+    # Die Breite der PID-Spalte richtet sich nach der größten PID auf dem System.
+    # Der Zeitstempel darf deshalb nicht an fester Absolutposition geschnitten
+    # werden, sondern erst hinter der PID.
+    out = ("    100 Sat Aug  1 08:21:05 2026     claude\n"
+           " 999999 Sat Aug  1 09:00:00 2026     claude\n")
+    monkeypatch.setattr(runway.subprocess, "check_output", lambda *a, **k: out)
+    assert runway.running_claude_procs() == {
+        "100": "Sat Aug  1 08:21:05 2026",
+        "999999": "Sat Aug  1 09:00:00 2026",
+    }
+
+
 def test_running_claude_procs_asks_ps_in_utc_c_locale(monkeypatch):
     # procStart in der Statusdatei ist UTC/C-Locale. Fragt Runway das System
     # in Lokalzeit, passt der Vergleich nie und die Menubar bliebe leer.
@@ -353,6 +376,18 @@ def test_find_active_excludes_recycled_pid(tmp_path, monkeypatch):
     write_status(tmp_path, 100, "sid-a", proc_start=PSTART)
     write_log(tmp_path, "sid-a", 100_000)
     assert runway.find_active_sessions() == []
+
+
+def test_find_active_keeps_session_on_single_digit_day(tmp_path, monkeypatch):
+    # Bewusst gegen echte `ps`-Ausgabe statt gegen ein gemocktes running_claude_procs:
+    # der Bug saß im Parser, nicht im Vergleich. Nur diese Kette deckt ihn ab.
+    # An jedem 1.–9. eines Monats polstert `ps` den Tag ("Aug  1") — ging die
+    # Polsterung verloren, verschwand jede Session aus der Menubar.
+    monkeypatch.setattr(runway.subprocess, "check_output",
+                        lambda *a, **k: " 100 Sat Aug  1 08:21:05 2026     claude\n")
+    write_status(tmp_path, 100, "sid-a", proc_start="Sat Aug  1 08:21:05 2026")
+    write_log(tmp_path, "sid-a", 100_000)
+    assert [s["sid"] for s in runway.find_active_sessions()] == ["sid-a"]
 
 
 def test_find_active_ignores_non_interactive_kinds(tmp_path, monkeypatch):
