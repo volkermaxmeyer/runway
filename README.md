@@ -1,5 +1,9 @@
 # Runway
 
+[![Tests](https://github.com/volkermaxmeyer/runway/actions/workflows/tests.yml/badge.svg)](https://github.com/volkermaxmeyer/runway/actions/workflows/tests.yml)
+[![Release](https://img.shields.io/github/v/release/volkermaxmeyer/runway)](https://github.com/volkermaxmeyer/runway/releases)
+[![License](https://img.shields.io/github/license/volkermaxmeyer/runway)](LICENSE)
+
 A tiny macOS menubar app that shows how full the context window of every active Claude Code session is — before a session unexpectedly runs out of room.
 
 When you run several Claude Code sessions, you can't see how close any of them is to filling its context window until it starts dropping earlier messages. Runway makes that visible at a glance (● / 🟡 / 🔴 + percent) and warns you per session at 60% and 80%, so you can wrap up or start fresh in time.
