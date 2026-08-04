@@ -1,17 +1,17 @@
- name: Tests
+name: Tests
 
-  on:
-    push:
-      branches: [main]
-    pull_request:
+on:
+  push:
+    branches: [main]
+  pull_request:
 
-  jobs:
-    test:
-      runs-on: macos-latest
-      steps:
-        - uses: actions/checkout@v4
-        - uses: actions/setup-python@v5
-          with:
-            python-version: "3.x"
-        - run: pip install -r requirements.txt -r requirements-dev.txt
-        - run: pytest -q
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: pytest -q
