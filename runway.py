@@ -137,8 +137,8 @@ def session_log_path(session_id):
     return hits[0] if hits else None
 
 
-def running_claude_procs():
-    """{pid: Startzeit} aller laufenden `claude`-Prozesse; None, wenn `ps` nicht
+def _ps_rows():
+    """(pid, Startzeit, Programm) aller laufenden Prozesse; None, wenn `ps` nicht
     auswertbar war. LC_ALL=C und TZ=UTC sind Pflicht, nicht Kosmetik: genau in
     diesem Format schreibt Claude Code `procStart` in die Statusdatei."""
     env = dict(os.environ, LC_ALL="C", TZ="UTC")
@@ -150,7 +150,7 @@ def running_claude_procs():
     except (OSError, subprocess.SubprocessError):
         # Bewusst nicht `except Exception`: Programmierfehler sollen durchschlagen.
         return None
-    procs = {}
+    rows = []
     for line in out.splitlines():
         head = PS_PID.match(line)
         if not head:
@@ -159,10 +159,74 @@ def running_claude_procs():
         # Als Block schneiden, nicht in Wörter zerlegen: `ps` polstert den Tag
         # rechtsbündig ("Aug  1") und Claude Code schreibt genau diese Polsterung
         # in die Statusdatei. Wortweises Zusammensetzen verlöre sie.
-        lstart, comm = rest[:LSTART_LEN], rest[LSTART_LEN:].strip()
-        if comm == "claude":
-            procs[head.group(1)] = lstart
-    return procs
+        rows.append((head.group(1), rest[:LSTART_LEN], rest[LSTART_LEN:].strip()))
+    return rows
+
+
+def running_claude_procs():
+    """{pid: Startzeit} aller laufenden `claude`-Prozesse; None, wenn `ps` nicht
+    auswertbar war.
+
+    Verglichen wird der Dateiname, nicht die ganze Spalte: `ps -o comm=` meldet
+    den Pfad, unter dem der Prozess gestartet wurde, und der wandert mit der
+    Installationsart (2026-08-06: ~/.local/bin/claude statt bloß "claude").
+    Der nackte Name bleibt gültig, falls Claude Code dorthin zurückwechselt."""
+    rows = _ps_rows()
+    if rows is None:
+        return None
+    return {pid: lstart for pid, lstart, comm in rows
+            if os.path.basename(comm) == "claude"}
+
+
+def running_procs():
+    """{pid: Startzeit} *aller* Prozesse, ohne Filter auf den Namen.
+
+    Nur für die Widerspruchsprüfung: die will gerade wissen, ob ein Prozess lebt,
+    den `running_claude_procs()` nicht (mehr) als `claude` erkennt."""
+    rows = _ps_rows()
+    if rows is None:
+        return None
+    return {pid: lstart for pid, lstart, _ in rows}
+
+
+def live_registered_sessions():
+    """Anzahl registrierter interaktiver Sessions, deren Prozess nachweislich
+    noch läuft.
+
+    Zählt nur — die Bedeutung entscheidet der Aufrufer: Kommt gleichzeitig keine
+    Session in der Anzeige an, liegt der Fehler bei uns. Zwei Fälle sind
+    ausdrücklich Normalbetrieb und zählen deshalb nicht mit: ein toter Prozess
+    (Claude Code räumt Statusdateien erst beim Start der nächsten Session auf)
+    und eine neu vergebene PID (erkennbar an der abweichenden Startzeit)."""
+    procs = running_procs()
+    if procs is None:
+        # `ps` unbrauchbar — das meldet bereits der Degraded-Pfad. Zwei Meldungen
+        # für denselben Defekt würden verwischen, welche davon greift.
+        return 0
+    unseen = 0
+    for st in read_status_files():
+        if st.get("kind", "interactive") != "interactive":
+            continue
+        pid = st.get("pid")
+        if pid is None:
+            continue
+        lstart = procs.get(str(pid))
+        if lstart is None:
+            continue  # Prozess beendet, Statusdatei noch nicht aufgeräumt
+        if st.get("procStart") and st["procStart"] != lstart:
+            continue  # PID neu vergeben — die Datei gehört einem Toten
+        unseen += 1
+    return unseen
+
+
+def broken_menu_lines(n):
+    """Klartext für den Fall, dass laufende Sessions nicht erkannt werden.
+
+    Das Menüleisten-Zeichen (● ?) sagt nur "hier stimmt etwas nicht"; die
+    Erklärung muss ohne den Kontext von heute verständlich bleiben."""
+    detail = ("1 Session läuft, wird nicht angezeigt" if n == 1
+              else f"{n} Sessions laufen, werden nicht angezeigt")
+    return ["⚠️ Erkennung gestört", detail]
 
 
 def find_active_sessions():
@@ -253,8 +317,16 @@ class Runway(rumps.App):
         sessions = find_active_sessions()
 
         if not sessions:
-            self.title = "● --"
-            self._rebuild_menu([rumps.MenuItem("Keine aktive Session")])
+            # "Keine Session offen" und "Erkennung kaputt" sahen bis 1.4.4 gleich
+            # aus — deshalb blieb der Bruch vom 6. August fünf Tage unbemerkt.
+            unseen = live_registered_sessions()
+            if unseen:
+                self.title = "● ?"
+                self._rebuild_menu(
+                    [rumps.MenuItem(line) for line in broken_menu_lines(unseen)])
+            else:
+                self.title = "● --"
+                self._rebuild_menu([rumps.MenuItem("Keine aktive Session")])
             return
 
         top = sessions[0]

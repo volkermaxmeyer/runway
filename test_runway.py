@@ -527,3 +527,77 @@ def test_find_active_excludes_dead_pid_without_proc_start(tmp_path, monkeypatch)
     write_status(tmp_path, 999, "sid-tot", proc_start=None)
     write_log(tmp_path, "sid-tot", 900_000)
     assert runway.find_active_sessions() == []
+
+
+# --- v1.4.4: Prozessname als Pfad + Widerspruchsprüfung ---
+
+def test_running_claude_procs_matches_full_path(monkeypatch):
+    # Claude Code startet inzwischen aus ~/.local/bin, und `ps -o comm=` meldet
+    # den vollen Pfad. Der nackte Name muss weiter gelten: fällt Claude Code
+    # darauf zurück, darf die Erkennung nicht erneut kippen.
+    out = (
+        " 100 Wed Jul 29 20:05:49 2026 /Users/x/.local/bin/claude\n"
+        " 101 Wed Jul 29 20:05:49 2026 claude\n"
+        " 102 Wed Jul 29 20:05:49 2026 /Applications/Claude.app/Contents/Helpers/x\n"
+        " 103 Wed Jul 29 20:05:49 2026 /usr/local/bin/claude-helper\n"
+    )
+    monkeypatch.setattr(runway.subprocess, "check_output", lambda *a, **k: out)
+    assert runway.running_claude_procs() == {
+        "100": "Wed Jul 29 20:05:49 2026",
+        "101": "Wed Jul 29 20:05:49 2026",
+    }
+
+
+def test_unrecognized_counts_live_session_that_was_not_displayed(tmp_path, monkeypatch):
+    # Der Kern: Prozess läuft, Startzeit passt — trotzdem kam nichts in der
+    # Anzeige an. Dann liegt der Fehler bei uns, nicht beim Nutzer.
+    monkeypatch.setattr(runway, "running_procs", lambda: _alive(100))
+    write_status(tmp_path, 100, "sid-a")
+    assert runway.live_registered_sessions() == 1
+
+
+def test_unrecognized_ignores_dead_pid(tmp_path, monkeypatch):
+    # Normalfall Feierabend: letztes Terminal zu, Statusdatei bleibt liegen,
+    # weil Claude Code erst beim nächsten Start aufräumt. Kein Fehler.
+    monkeypatch.setattr(runway, "running_procs", lambda: _alive(100))
+    write_status(tmp_path, 999, "sid-tot")
+    assert runway.live_registered_sessions() == 0
+
+
+def test_unrecognized_ignores_recycled_pid(tmp_path, monkeypatch):
+    # PID lebt, gehört aber einem anderen Prozess — erkennbar an der Startzeit.
+    monkeypatch.setattr(runway, "running_procs", lambda: _alive(100))
+    write_status(tmp_path, 100, "sid-a", proc_start="Mon Jul 27 08:00:00 2026")
+    assert runway.live_registered_sessions() == 0
+
+
+def test_unrecognized_ignores_non_interactive(tmp_path, monkeypatch):
+    monkeypatch.setattr(runway, "running_procs", lambda: _alive(100))
+    write_status(tmp_path, 100, "sid-bg", kind="bg")
+    assert runway.live_registered_sessions() == 0
+
+
+def test_unrecognized_silent_when_ps_unusable(tmp_path, monkeypatch):
+    # Fällt `ps` aus, meldet das bereits der Degraded-Pfad. Zwei Meldungen für
+    # denselben Defekt würden verwischen, welche greift.
+    monkeypatch.setattr(runway, "running_procs", lambda: None)
+    write_status(tmp_path, 100, "sid-a")
+    assert runway.live_registered_sessions() == 0
+
+
+def test_unrecognized_counts_all_affected_sessions(tmp_path, monkeypatch):
+    monkeypatch.setattr(runway, "running_procs", lambda: _alive(100, 101))
+    write_status(tmp_path, 100, "sid-a")
+    write_status(tmp_path, 101, "sid-b")
+    assert runway.live_registered_sessions() == 2
+
+
+def test_broken_menu_lines_singular_and_plural():
+    assert runway.broken_menu_lines(1) == [
+        "⚠️ Erkennung gestört",
+        "1 Session läuft, wird nicht angezeigt",
+    ]
+    assert runway.broken_menu_lines(3) == [
+        "⚠️ Erkennung gestört",
+        "3 Sessions laufen, werden nicht angezeigt",
+    ]
