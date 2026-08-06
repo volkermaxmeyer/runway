@@ -601,3 +601,26 @@ def test_broken_menu_lines_singular_and_plural():
         "⚠️ Erkennung gestört",
         "3 Sessions laufen, werden nicht angezeigt",
     ]
+
+
+# --- v1.4.5: procStart ist Pflicht, aber nur für die Anzeige ---
+
+def test_find_active_excludes_live_pid_without_proc_start(tmp_path, monkeypatch):
+    # Ohne Zeitstempel lässt sich nicht belegen, dass die PID noch derselben
+    # Session gehört — eine neu vergebene Nummer würde eine beendete Session
+    # wiederbeleben. Für die Anzeige zählt nur, was verifizierbar ist.
+    monkeypatch.setattr(runway, "running_claude_procs", lambda: _alive(100))
+    write_status(tmp_path, 100, "sid-a", proc_start=None)
+    write_log(tmp_path, "sid-a", 100_000)
+    assert runway.find_active_sessions() == []
+
+
+def test_unverifiable_session_still_triggers_the_contradiction(tmp_path, monkeypatch):
+    # Gegenstück zum Test darüber, und der eigentliche Punkt der Asymmetrie:
+    # Die Anzeige ist streng, die Widerspruchsprüfung bleibt großzügig. Sonst
+    # verschwänden Sessions ohne procStart lautlos — genau die Fehlerklasse,
+    # gegen die 1.4.4 gebaut wurde. Dieser Test startet grün; er hält die
+    # Großzügigkeit fest, damit niemand später beide Stellen gleich verschärft.
+    monkeypatch.setattr(runway, "running_procs", lambda: _alive(100))
+    write_status(tmp_path, 100, "sid-a", proc_start=None)
+    assert runway.live_registered_sessions() == 1

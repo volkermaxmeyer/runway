@@ -7,7 +7,7 @@ OPTIONS = {
         "CFBundleName": "Runway",
         "CFBundleDisplayName": "Runway",
         "CFBundleIdentifier": "com.volkermaxmeyer.runway",
-        "CFBundleShortVersionString": "1.4.4",
+        "CFBundleShortVersionString": "1.4.5",
         "LSUIElement": True,  # Menubar-App: kein Dock-Icon
     },
     "packages": ["rumps"],

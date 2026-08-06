@@ -215,6 +215,10 @@ def live_registered_sessions():
             continue  # Prozess beendet, Statusdatei noch nicht aufgeräumt
         if st.get("procStart") and st["procStart"] != lstart:
             continue  # PID neu vergeben — die Datei gehört einem Toten
+        # Hier steht bewusst `and`, in find_active_sessions() nicht: fehlt der
+        # Zeitstempel, verschweigt die Anzeige die Session, diese Zählung aber
+        # nicht. Genau diese Asymmetrie verwandelt einen stillen Ausfall in ein
+        # sichtbares "● ?". Wer beide Stellen angleicht, nimmt das zurück.
         unseen += 1
     return unseen
 
@@ -253,8 +257,14 @@ def find_active_sessions():
             proc_start = procs.get(str(pid))
             if proc_start is None:
                 continue  # Prozess beendet, Statusdatei noch nicht aufgeräumt
-            if st.get("procStart") and st["procStart"] != proc_start:
-                continue  # PID neu vergeben — die Datei gehört einem Toten
+            if st.get("procStart") != proc_start:
+                # Abweichender Zeitstempel heißt: PID neu vergeben, die Datei
+                # gehört einem Toten. Ein *fehlender* zählt seit 1.4.5 genauso —
+                # ohne ihn ist die Zuordnung PID→Session schlicht nicht belegbar,
+                # und Anzeigen ist hier die riskantere Wahl als Weglassen.
+                # Lautlos bleibt der Fall trotzdem nicht: live_registered_sessions()
+                # prüft bewusst großzügiger und macht daraus ein "● ?".
+                continue
         path = st.get("logPath") or session_log_path(sid)
         data = read_session(path) if path else None
         sessions.append({
