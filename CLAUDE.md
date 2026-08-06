@@ -5,7 +5,7 @@ macOS menubar app: shows the context fill level of all active Claude Code sessio
 ## Structure
 
 - `runway.py` — the whole app (single file, rumps). Deliberately not split into modules: at ~300 lines that would be structure for its own sake.
-- `test_runway.py` — pytest regression net over the GUI-free logic (54 tests). The outside world (`SESSIONS_DIR`, `PROJECTS_DIR`, `running_claude_procs`, `subprocess`) is replaced via monkeypatch, so `runway.py` needs no dependency injection. An autouse fixture points **both** read directories at `tmp_path` — without it the suite would silently read the developer's real sessions and pass or fail depending on the machine. Fixtures are synthetic and inline — never commit real session logs, they leak local paths and project names into a public repo.
+- `test_runway.py` — pytest regression net over the GUI-free logic (57 tests). The outside world (`SESSIONS_DIR`, `PROJECTS_DIR`, `running_claude_procs`, `subprocess`) is replaced via monkeypatch, so `runway.py` needs no dependency injection. An autouse fixture points **both** read directories at `tmp_path` — without it the suite would silently read the developer's real sessions and pass or fail depending on the machine. Fixtures are synthetic and inline — never commit real session logs, they leak local paths and project names into a public repo.
 - `setup.py` — py2app configuration; **the single source of truth for the version number**
 - `Makefile` — `make install` / `make test` / `make run` / `make icon`
 - `make_icon.py` — generates `icon.icns` from `icon_source.png` (sneaker motif, via pillow)
@@ -22,6 +22,10 @@ make install     # build + deploy to /Applications + restart, in one step
 **Commit ≠ deploy.** The installed `.app` is a frozen snapshot with no link to the source; every commit after it creates silent drift and nothing warns you. This repo shipped an old binary for two weeks that way. After a behaviour change: bump the version in `setup.py`, run `make install`, then check the version line at the bottom of the dropdown — if it doesn't match, the deploy is missing.
 
 `build/` and `dist/` are throwaway artifacts (in .gitignore).
+
+CI runs the suite on every push (`.github/workflows/tests.yml`, `pytest -q` on macos-latest). It guards the logic, not the bundle — `make install` stays a local, manual step, and a green badge says nothing about which version is actually deployed.
+
+Changing anything under `.github/workflows/` needs the `workflow` scope on your GitHub token (`gh auth status`); with only `repo`, the API answers with a misleading `404` rather than a permission error.
 
 ## Two Claude Code internals this depends on
 
@@ -46,6 +50,8 @@ Do **not** rebuild the log path from `cwd`. The encoding rule (`[^A-Za-z0-9] →
 Runway is written with Claude Code. Two habits did most of the work, and both are worth keeping.
 
 **Test first, and watch the test fail.** Every behaviour change starts with a test that is red for the right reason — the failure message gets read, not assumed. A test written after the code passes immediately, which proves nothing: it can't tell you it would have caught the bug. Two of the rules in `find_active_sessions` exist only because a test failed the way it was supposed to.
+
+**A green suite is not coverage — look at what the fixtures never say.** v1.4.3 walked past 54 passing tests because every fixture happened to use a two-digit day of the month, and the bug existed only for single-digit ones. The suite wasn't thin, it was uniform: it exercised the same shape of input over and over. Anything touching dates, times or locale formatting needs the padded *and* the short case written in on purpose — the example that comes to mind naturally never covers both. Same trap, second edge: rewriting an existing test to use real input instead of a mock makes it a new test, and it needs its own red run. The end-to-end test added here went green immediately after that rewrite; only resetting `runway.py` to `HEAD` proved it would have caught the bug at all.
 
 **Split the roles, and let the reviewer look wider than the task.** For the v1.3.1 work the job ran through three separate agents with clean context: an *architect* who only planned, a *writer* who only implemented that plan under TDD, and a *reviewer* who saw the finished diff without knowing the reasoning behind it.
 
