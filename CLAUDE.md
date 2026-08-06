@@ -6,6 +6,7 @@ macOS menubar app: shows the context fill level of all active Claude Code sessio
 
 - `runway.py` — the whole app (single file, rumps). Deliberately not split into modules: at ~300 lines that would be structure for its own sake.
 - `test_runway.py` — pytest regression net over the GUI-free logic (65 tests). The outside world (`SESSIONS_DIR`, `PROJECTS_DIR`, `running_claude_procs`, `subprocess`) is replaced via monkeypatch, so `runway.py` needs no dependency injection. An autouse fixture points **both** read directories at `tmp_path` — without it the suite would silently read the developer's real sessions and pass or fail depending on the machine. Fixtures are synthetic and inline — never commit real session logs, they leak local paths and project names into a public repo.
+- `smoke_test.py` — the counterpart to the suite: runs against the **real** machine (`make smoke`, and automatically at the end of `make install`). Asks the two questions the suite structurally cannot: is the version in `/Applications` the one in `setup.py`, and does Runway see the sessions that are verifiably running? Three outcomes — passed, failed, or skipped when no session is open; a skip must never read as a pass.
 - `setup.py` — py2app configuration; **the single source of truth for the version number**
 - `Makefile` — `make install` / `make test` / `make run` / `make icon`
 - `make_icon.py` — generates `icon.icns` from `icon_source.png` (sneaker motif, via pillow)
@@ -15,9 +16,12 @@ macOS menubar app: shows the context fill level of all active Claude Code sessio
 
 ```bash
 make test        # pytest (needs: ./venv/bin/pip install -r requirements-dev.txt)
+make smoke       # check the deployed app against the real machine
 make run         # dev: run directly, no bundle (menu shows "dev")
-make install     # build + deploy to /Applications + restart, in one step
+make install     # build + deploy to /Applications + restart + smoke, in one step
 ```
+
+**The suite and the smoke test cover different things, and the difference is the point.** `test_runway.py` redirects the outside world to `tmp_path` — status files, logs and `ps` output are all invented there. That is correct for a regression net, but it means the suite never touches the boundary where every real bug in this project has come from: how `ps` formats its output, where Claude Code is installed, which locale a GUI process inherits. On 6 August, 65 green tests and a blind menubar were true at the same time. `smoke_test.py` asks the same questions against the actual machine, which is why it runs at the end of every `make install`. A failing smoke test does **not** fail the deploy: the install worked, the software just doesn't do what it should — two different statements.
 
 **Commit ≠ deploy.** The installed `.app` is a frozen snapshot with no link to the source; every commit after it creates silent drift and nothing warns you. This repo shipped an old binary for two weeks that way. After a behaviour change: bump the version in `setup.py`, run `make install`, then check the version line at the bottom of the dropdown — if it doesn't match, the deploy is missing.
 

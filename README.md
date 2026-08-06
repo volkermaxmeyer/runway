@@ -16,6 +16,7 @@ When you run several Claude Code sessions, you can't see how close any of them i
 - Clicking opens a dropdown with **one line per running session**, including several in the same folder: session name, percent, absolute token count.
 - A session that is running but hasn't produced a turn yet (freshly started, or just after `/clear`) shows as `○ … — noch leer` instead of disappearing.
 - Sessions disappear as soon as their `claude` process exits — not on a timer.
+- `● --` means no session is open. `● ?` means something is wrong with Runway itself: a session is verifiably running and yet nothing reaches the display. The two used to look identical, which is how a broken process filter once went unnoticed for five days.
 
 ## How it works
 
@@ -46,12 +47,12 @@ cd runway
 python3 -m venv venv
 ./venv/bin/pip install -r requirements.txt
 
-make install                         # build + deploy to /Applications + restart
+make install                         # build + deploy to /Applications + restart + smoke test
 ```
 
-Other targets: `make run` (run directly, no bundle — the menu then shows "dev"), `make test` (requires `./venv/bin/pip install -r requirements-dev.txt`), `make icon`, `make build`, `make clean`.
+Other targets: `make run` (run directly, no bundle — the menu then shows "dev"), `make test` (requires `./venv/bin/pip install -r requirements-dev.txt`), `make smoke`, `make icon`, `make build`, `make clean`.
 
-Use `make install` rather than building by hand. A running `.app` is a frozen snapshot with no link to the source, so "committed" and "installed" drift apart silently — that happened here for two weeks. The version at the bottom of the dropdown is the check: if it doesn't match `setup.py`, the deploy is missing.
+Use `make install` rather than building by hand. A running `.app` is a frozen snapshot with no link to the source, so "committed" and "installed" drift apart silently — that happened here for two weeks. The version at the bottom of the dropdown is the check: if it doesn't match `setup.py`, the deploy is missing. Since v1.4.4 `make install` also ends with a smoke test against the real machine: it compares the deployed version with `setup.py` and verifies that Runway actually sees the sessions that are running. It reports without failing the build — the install succeeded either way.
 
 <details>
 <summary>What <code>make install</code> does</summary>
@@ -61,6 +62,7 @@ Use `make install` rather than building by hand. A running `.app` is a frozen sn
 pkill -x Runway; ditto dist/Runway.app /Applications/Runway.app
 touch /Applications/Runway.app       # required: ditto keeps the old bundle date, so macOS caches the old icon
 open /Applications/Runway.app
+./venv/bin/python smoke_test.py     # does the deployed app see what's actually running?
 ```
 </details>
 
