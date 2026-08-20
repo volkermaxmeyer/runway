@@ -69,6 +69,25 @@ def make_turns(cwd, turns):
     return "\n".join(lines) + "\n"
 
 
+def turn_line(model, usage):
+    return json.dumps({"message": {"usage": usage, "model": model}})
+
+
+def compact_line(post_tokens, pre_tokens=305_855):
+    """Die Systemzeile, die /compact schreibt — type system, ohne message."""
+    meta = {"trigger": "manual", "preTokens": pre_tokens}
+    if post_tokens is not None:
+        meta["postTokens"] = post_tokens
+    return json.dumps({"type": "system", "subtype": "compact_boundary",
+                       "content": "Conversation compacted",
+                       "compactMetadata": meta})
+
+
+def make_log(cwd, lines):
+    """Kopfzeile (cwd) + beliebige fertige JSONL-Zeilen."""
+    return "\n".join([json.dumps({"cwd": cwd})] + lines) + "\n"
+
+
 def write_active(directory, name, cwd, total, mtime):
     p = directory / name
     p.write_text(make_session(cwd=cwd, usage={"input_tokens": total}))
@@ -136,6 +155,56 @@ def test_read_session_zero_total_returns_none(tmp_path):
     p = tmp_path / "s.jsonl"
     p.write_text(make_turns("/proj/a", [("claude-opus-5", {"input_tokens": 0})]))
     assert runway.read_session(str(p)) is None
+
+
+def test_read_session_compact_boundary_resets_total(tmp_path):
+    # /compact schreibt keinen usage-Block, nur diese Systemzeile. Wird sie
+    # überlesen, bleibt der Vor-Compact-Stand stehen, bis ein neuer Turn läuft —
+    # sichtbar falsch genau dann, wenn man wegen Platzmangel compactiert und die
+    # Session danach liegen lässt.
+    p = tmp_path / "s.jsonl"
+    p.write_text(make_log("/proj/a", [
+        turn_line("claude-opus-5", {"input_tokens": 500_000}),
+        compact_line(10_579),
+    ]))
+    s = runway.read_session(str(p))
+    assert s["total"] == 10_579
+    assert s["window"] == 1_000_000  # Modell bleibt das der letzten usage-Zeile
+    assert s["pct"] == 1
+
+
+def test_read_session_turn_after_compact_wins(tmp_path):
+    # Nach dem Compact zählt wieder die usage — sie kennt den Neuaufbau aus
+    # System-Prompt, Tools und Skills, den postTokens noch nicht enthält.
+    p = tmp_path / "s.jsonl"
+    p.write_text(make_log("/proj/a", [
+        turn_line("claude-opus-5", {"input_tokens": 500_000}),
+        compact_line(9_619),
+        turn_line("claude-opus-5", {"input_tokens": 51_101}),
+    ]))
+    assert runway.read_session(str(p))["total"] == 51_101
+
+
+def test_read_session_repeated_compacts(tmp_path):
+    p = tmp_path / "s.jsonl"
+    p.write_text(make_log("/proj/a", [
+        turn_line("claude-opus-5", {"input_tokens": 500_000}),
+        compact_line(9_619),
+        turn_line("claude-opus-5", {"input_tokens": 400_000}),
+        compact_line(13_905),
+    ]))
+    assert runway.read_session(str(p))["total"] == 13_905
+
+
+def test_read_session_compact_without_post_tokens_keeps_last_turn(tmp_path):
+    # Fehlt das Feld, ist der neue Stand unbekannt. Dann lieber der alte Wert
+    # als gar keine Anzeige.
+    p = tmp_path / "s.jsonl"
+    p.write_text(make_log("/proj/a", [
+        turn_line("claude-opus-5", {"input_tokens": 500_000}),
+        compact_line(None),
+    ]))
+    assert runway.read_session(str(p))["total"] == 500_000
 
 
 def test_read_session_head_tail_split(tmp_path, monkeypatch):

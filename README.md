@@ -26,12 +26,13 @@ When you run several Claude Code sessions, you can't see how close any of them i
 - The log file is found by searching `~/.claude/projects/*/<sessionId>.jsonl`, never by rebuilding the path from the working directory: Claude Code encodes folder names over UTF-16 units and Python over code points, so paths containing emoji would silently resolve differently. The single `*` also keeps subagent logs, which live one level deeper, structurally out.
 - Only `kind: "interactive"` sessions are shown — background and daemon processes don't belong in the dropdown.
 - Context = `input_tokens + cache_creation_input_tokens + cache_read_input_tokens` from the last real assistant turn. Interrupted requests leave a `<synthetic>` placeholder carrying an all-zero usage block; those are ignored, otherwise a full session would read as 0%.
+- `/compact` writes no usage block, only a `compact_boundary` system line holding `compactMetadata.postTokens`. That counts as a turn too, so the figure drops immediately instead of waiting for the next request. A real turn after it wins again — `postTokens` doesn't yet include the system prompt, tools and skills the next request rebuilds.
 - If `ps` itself fails, Runway shows the registered sessions unchecked, logs a warning to stderr and stays silent — better one stale line than a blank menubar. If `~/.claude/sessions/` is missing entirely, the menubar shows `● --` plus a warning: loud, not silently wrong.
 - Context window per model: Opus / Sonnet / Fable / Mythos → 1M, Haiku → 200K, unknown → 200K (conservative).
 - Notifications fire once per threshold crossing (60% yellow, 80% red), tracked per session id.
 - **First run:** on the first warning, macOS asks for notification permission for Runway — allow it, or the warnings won't come through.
 
-It reads only the start of each log (to skip subagent logs) and the end (for the latest usage) rather than whole files, so it stays cheap even with large sessions.
+It reads only the start of each log (to skip subagent logs) and the end (for the latest usage or compact boundary) rather than whole files, so it stays cheap even with large sessions.
 
 ## Requirements
 
@@ -76,6 +77,7 @@ Runway is menubar-only (no Dock icon). For autostart, add it as a Login Item (Sy
 
 ## Version history
 
+- **V1.4.6** (2026-08-20) — fixed the menubar keeping the pre-`/compact` figure. `/compact` writes no usage block, so the last real turn stayed the newest thing Runway could see and a session freshly compacted from 305K to 10K still read 30%. The `compact_boundary` line it does write carries `postTokens`, which is now read as a turn in its own right. Wrong in the dangerous direction: it warned red on a session that was empty. Tests 67 → 71
 - **V1.4.5** (2026-08-06) — `procStart` is now required, not optional. Without that timestamp there is no way to prove a PID still belongs to the session that registered it, so a recycled number could resurrect a finished session; such an entry is no longer displayed. Deliberately asymmetric: the contradiction check from v1.4.4 stays lenient and still counts it, so the case surfaces as `● ?` instead of vanishing silently. Two guards, one per side. Tests 65 → 67
 - **V1.4.4** (2026-08-06) — fixed every session disappearing after Claude Code moved to `~/.local/bin`: `ps -o comm=` reports the path a process was started from, and the filter compared that whole string against `claude`. It now compares the file name, so the path can move again without breaking anything. Also adds a contradiction check — if a registered session's process is verifiably alive and nothing reaches the display, the menubar shows `● ?` and the dropdown says why, instead of looking exactly like "no session open". That silence is why this bug went unnoticed for five days. Tests 57 → 65
 - **V1.4.3** (2026-08-01) — fixed the menubar showing "no active session" while sessions were running, on the 1st–9th of a month only. `ps` right-pads single-digit days (`Aug  1`) and Claude Code copies that string verbatim into its status file; the parser rebuilt the timestamp with `split()`/`join()`, collapsing the padding, so the liveness check failed for every session. Timestamps are now cut as a fixed-width block behind the PID. No v1.4.2 release — that number went to an interim symptom fix, superseded the same day. Tests 54 → 57

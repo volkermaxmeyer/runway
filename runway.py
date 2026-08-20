@@ -49,6 +49,10 @@ TAIL_BYTES = 262_144  # Dateiende: hier steht die letzte usage-Zeile
 # echten Stand überschreiben.
 SYNTHETIC_MODEL = "<synthetic>"
 
+# Systemzeile, die /compact hinterlässt. Ihr compactMetadata.postTokens ist der
+# einzige Beleg für den Füllstand nach dem Compact, bis der nächste Turn läuft.
+COMPACT_BOUNDARY = "compact_boundary"
+
 
 def context_window_for(model):
     name = (model or "").lower()
@@ -68,7 +72,8 @@ def parse_lines(chunk):
 
 def read_session(path):
     """Füllstand einer Session-Datei. Identität und Name liefert die Statusdatei;
-    hier zählt nur noch die letzte echte usage. None = kein verwertbarer Turn."""
+    hier zählt nur noch das letzte Signal — eine echte usage-Zeile oder eine
+    Compact-Grenze. None = kein verwertbarer Turn."""
     size = os.path.getsize(path)
     with open(path, "rb") as f:
         head = f.read(HEAD_BYTES)
@@ -84,24 +89,32 @@ def read_session(path):
         if data.get("isSidechain"):
             return None  # Subagenten-Log; der Glob hält sie schon fern, doppelt hält
 
-    usage = None
+    total = None
     model = None
     for data in parse_lines(tail.decode("utf-8", errors="replace")):
+        if data.get("subtype") == COMPACT_BOUNDARY:
+            # /compact schreibt keinen usage-Block, sondern nur diese Systemzeile
+            # (type "system", ohne message). Wer sie überliest, zeigt bis zum
+            # nächsten Turn den Vor-Compact-Stand — also gerade dann zu viel,
+            # wenn wegen Platzmangel compactiert und danach pausiert wurde.
+            post = (data.get("compactMetadata") or {}).get("postTokens")
+            if isinstance(post, int):
+                total = post
+            continue
         msg = data.get("message")
         if isinstance(msg, dict) and msg.get("usage"):
             if msg.get("model") == SYNTHETIC_MODEL:
                 continue
             usage = msg["usage"]
+            # Ein Turn nach dem Compact gewinnt wieder: postTokens kennt den
+            # Neuaufbau aus System-Prompt, Tools und Skills noch nicht.
+            total = (
+                usage.get("input_tokens", 0)
+                + usage.get("cache_creation_input_tokens", 0)
+                + usage.get("cache_read_input_tokens", 0)
+            )
             model = msg.get("model", "")
-    if not usage:
-        return None
-
-    total = (
-        usage.get("input_tokens", 0)
-        + usage.get("cache_creation_input_tokens", 0)
-        + usage.get("cache_read_input_tokens", 0)
-    )
-    if total == 0:
+    if not total:
         return None  # kein echter Turn — nichts zu melden
     window = context_window_for(model)
     pct = min(int(total / window * 100), 100)
