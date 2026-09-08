@@ -14,6 +14,7 @@ When you run several Claude Code sessions, you can't see how close any of them i
 
 - The menubar shows the **fullest** active session; with several open, it appends the count — e.g. `🟡 72% · 3` (that's the max, not a sum).
 - Clicking opens a dropdown with **one line per running session**, including several in the same folder: session name, percent, absolute token count.
+- **Clicking a session line brings its Terminal window to the front** — the window that session is already running in. Nothing is restarted, no second process on the same log. Sessions running outside Terminal.app (tmux, iTerm, VS Code) stay listed but say so when clicked.
 - A session that is running but hasn't produced a turn yet (freshly started, or just after `/clear`) shows as `○ … — noch leer` instead of disappearing.
 - Sessions disappear as soon as their `claude` process exits — not on a timer.
 - `● --` means no session is open. `● ?` means something is wrong with Runway itself: a session is verifiably running and yet nothing reaches the display. The two used to look identical, which is how a broken process filter once went unnoticed for five days.
@@ -31,6 +32,7 @@ When you run several Claude Code sessions, you can't see how close any of them i
 - Context window per model: Opus / Sonnet / Fable / Mythos → 1M, Haiku → 200K, unknown → 200K (conservative).
 - Notifications fire once per threshold crossing (60% yellow, 80% red), tracked per session id.
 - **First run:** on the first warning, macOS asks for notification permission for Runway — allow it, or the warnings won't come through.
+- **Automation permission:** the first click on a session line makes macOS ask whether Runway may control Terminal. The app is ad-hoc signed, and macOS ties that permission to a checksum of the whole bundle — so **every `make install` invalidates it** and the dialog returns once. That is expected, not a bug.
 
 It reads only the start of each log (to skip subagent logs) and the end (for the latest usage or compact boundary) rather than whole files, so it stays cheap even with large sessions.
 
@@ -77,6 +79,7 @@ Runway is menubar-only (no Dock icon). For autostart, add it as a Login Item (Sy
 
 ## Version history
 
+- **V1.5.0** (2026-09-08) — session lines in the dropdown are clickable: a click brings the Terminal window that session is running in to the front. The mapping runs session → `pid` → `tty` → Terminal tab, and re-checks `procStart` on the way, so a recycled PID cannot pull up a stranger's window. Failures name their cause — "not in a Terminal.app tab" and "automation not permitted" are different problems and get different messages. They are shown as an alert, not a notification: Runway is not registered for notifications with macOS, so that channel would have been silent. Tests 71 → 94
 - **V1.4.6** (2026-08-20) — fixed the menubar keeping the pre-`/compact` figure. `/compact` writes no usage block, so the last real turn stayed the newest thing Runway could see and a session freshly compacted from 305K to 10K still read 30%. The `compact_boundary` line it does write carries `postTokens`, which is now read as a turn in its own right. Wrong in the dangerous direction: it warned red on a session that was empty. Tests 67 → 71
 - **V1.4.5** (2026-08-06) — `procStart` is now required, not optional. Without that timestamp there is no way to prove a PID still belongs to the session that registered it, so a recycled number could resurrect a finished session; such an entry is no longer displayed. Deliberately asymmetric: the contradiction check from v1.4.4 stays lenient and still counts it, so the case surfaces as `● ?` instead of vanishing silently. Two guards, one per side. Tests 65 → 67
 - **V1.4.4** (2026-08-06) — fixed every session disappearing after Claude Code moved to `~/.local/bin`: `ps -o comm=` reports the path a process was started from, and the filter compared that whole string against `claude`. It now compares the file name, so the path can move again without breaking anything. Also adds a contradiction check — if a registered session's process is verifiably alive and nothing reaches the display, the menubar shows `● ?` and the dropdown says why, instead of looking exactly like "no session open". That silence is why this bug went unnoticed for five days. Tests 57 → 65

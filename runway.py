@@ -6,9 +6,11 @@ import glob
 import plistlib
 import re
 import subprocess
+import threading
 from pathlib import Path
 
 import rumps
+from PyObjCTools.AppHelper import callAfter as call_after
 
 log = logging.getLogger("runway")
 
@@ -25,6 +27,55 @@ THRESHOLD_RED = 80
 # "ps" wäre dort nicht auffindbar.
 PS_BIN = "/bin/ps"
 SUBPROCESS_TIMEOUT = 5
+
+# Gleicher Grund wie bei PS_BIN. osascript läuft nebenläufig und darf deshalb
+# lange warten: solange der Automation-Freigabedialog offen steht, blockiert der
+# AppleEvent. Mit den 5 Sekunden von oben würde der Dialog abgewürgt, bevor der
+# Nutzer entschieden hat — der allererste Klick wäre strukturell nicht bestehbar.
+OSASCRIPT_BIN = "/usr/bin/osascript"
+OSASCRIPT_TIMEOUT = 60
+
+# AppleEvent-Fehler "Not authorized to send Apple events to Terminal."
+TCC_DENIED = "-1743"
+
+# Holt den Terminal-Tab einer Session nach vorn. Vier Details tragen hier:
+# `every … whose` statt `first`, weil Terminal Tabs nach `exit` offen lässt
+# ([Process completed]) und deren /dev/ttysNNN für neue Tabs wiederverwendet
+# wird — bei mehr als einem Treffer wird nicht geraten. `busy` trennt den Tab
+# mit laufendem claude von so einer Leiche. `miniaturized` muss zurückgesetzt
+# werden, weil weder frontmost noch activate ein Fenster aus dem Dock holen —
+# ohne die Zeile sähe der Klick wie ein Nulleffekt aus und meldete nicht einmal
+# einen Fehler. Und das `try` fängt Terminals Einstellungsfenster ab, die
+# Elemente von `every window` sind, aber keine Tabs haben.
+REVEAL_SCRIPT = """on run argv
+    set target to item 1 of argv
+    tell application "Terminal"
+        repeat with w in windows
+            try
+                set hits to (every tab of w whose tty is target and busy is true)
+                if (count of hits) is 1 then
+                    set miniaturized of w to false
+                    set selected tab of w to item 1 of hits
+                    set frontmost of w to true
+                    activate
+                    return "ok"
+                end if
+            end try
+        end repeat
+    end tell
+    return "notfound"
+end run
+"""
+
+# Zwei Ursachen, zwei Texte. Die eine ist mit zwei Klicks behoben, die andere
+# ist Normalbetrieb ohne Handlungsbedarf — ein gemeinsamer Text zeigte dauerhaft
+# auf die falsche Ursache. Genau der Fehler, gegen den 1.4.4 gebaut wurde.
+REVEAL_MESSAGES = {
+    "notfound": "Diese Session läuft nicht in einem Terminal.app-Tab — "
+                "etwa in tmux, iTerm oder VS Code.",
+    "denied": "Runway darf Terminal nicht steuern. Freigeben unter "
+              "Systemeinstellungen → Datenschutz & Sicherheit → Automatisierung.",
+}
 
 # `ps -Ao pid=,lstart=,comm=` liefert drei Felder fester Ordnung. Die Breite der
 # PID-Spalte richtet sich nach der größten PID des Systems, der Zeitstempel ist
@@ -202,6 +253,71 @@ def running_procs():
     return {pid: lstart for pid, lstart, _ in rows}
 
 
+def terminal_tty(pid, proc_start):
+    """Kontroll-Terminal eines Prozesses als /dev-Pfad — aber nur, wenn die PID
+    nachweislich noch derselben Session gehört. None sonst.
+
+    Die Prüfung gegen procStart ist der Kern, nicht Beiwerk: find_active_sessions()
+    belegt die Zuordnung PID→Session, und ein Klick-Pfad, der sie nur glaubt,
+    wäre ein zweiter PID-Konsument mit niedrigerem Sicherheitsniveau. Sein
+    Fehlerfall — ein fremdes Fenster kommt nach vorn — ist vom Erfolgsfall nicht
+    unterscheidbar.
+
+    LC_ALL=C und TZ=UTC aus demselben Grund wie in _ps_rows(): genau in diesem
+    Format schreibt Claude Code procStart in die Statusdatei."""
+    env = dict(os.environ, LC_ALL="C", TZ="UTC")
+    try:
+        out = subprocess.check_output(
+            [PS_BIN, "-o", "tty=,lstart=", "-p", str(pid)], text=True,
+            stderr=subprocess.DEVNULL, timeout=SUBPROCESS_TIMEOUT, env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # "ttys000  Fri Sep  4 07:13:14 2026    \n" — `ps` polstert die tty-Spalte
+    # rechts auf und hängt hinter lstart weitere Leerzeichen an. Deshalb strip()
+    # und nicht rstrip("\n"): letzteres ergäbe "/dev/ttys000 ", einen Pfad, der
+    # nie einen Tab trifft, und keine Fixture ohne Polsterung würde es merken.
+    parts = out.split(None, 1)
+    if len(parts) != 2:
+        return None
+    tty, lstart = parts[0], parts[1].strip()
+    if tty == "??":
+        return None  # Prozess ohne Kontroll-Terminal
+    if lstart != proc_start:
+        return None  # PID neu vergeben — die Nummer gehört einem Fremden
+    return f"/dev/{tty}"
+
+
+def reveal_terminal(pid, proc_start):
+    """Holt den Terminal-Tab dieser Session nach vorn.
+
+    "ok" | "notfound" | "denied" — drei Ausgänge, weil "keine Freigabe" mit zwei
+    Klicks behoben ist und "kein Terminal-Tab" Normalbetrieb bleibt."""
+    tty = terminal_tty(pid, proc_start)
+    if tty is None:
+        return "notfound"
+    try:
+        out = subprocess.check_output(
+            [OSASCRIPT_BIN, "-", tty], input=REVEAL_SCRIPT, text=True,
+            stderr=subprocess.PIPE, timeout=OSASCRIPT_TIMEOUT,
+        )
+    except subprocess.CalledProcessError as e:
+        err = e.stderr or ""
+        if TCC_DENIED in err:
+            return "denied"
+        log.warning("osascript fehlgeschlagen: %s", err.strip())
+        return "notfound"
+    except (OSError, subprocess.SubprocessError) as e:
+        # Bewusst nicht `except Exception` — wie in _ps_rows(). Achtung: die
+        # Garantie dahinter ("Programmierfehler schlagen durch") gilt auf diesem
+        # Pfad nicht, denn rumps fängt jede Exception aus einem Menü-Callback ab
+        # und schreibt sie auf ein stderr, das bei einem per Login-Item
+        # gestarteten Bundle niemand liest. Deshalb hier überall log.warning.
+        log.warning("osascript nicht ausführbar: %s", e)
+        return "notfound"
+    return "ok" if out.strip() == "ok" else "notfound"  # osascript hängt \n an
+
+
 def live_registered_sessions():
     """Anzahl registrierter interaktiver Sessions, deren Prozess nachweislich
     noch läuft.
@@ -284,6 +400,10 @@ def find_active_sessions():
             "sid": sid,
             # Claude Codes eigener Name unterscheidet Sessions im selben Ordner.
             "name": st.get("name") or Path(st.get("cwd", "")).name or sid[:8],
+            # Beide nur für den Klick-Pfad — und nur zusammen brauchbar: die pid
+            # sagt, wo zu suchen ist, procStart belegt, dass sie noch stimmt.
+            "pid": pid,
+            "proc_start": st.get("procStart"),
             # pct None = läuft, hat aber noch keinen echten Turn (frisch oder /clear).
             "pct": data["pct"] if data else None,
             "total": data["total"] if data else None,
@@ -310,6 +430,30 @@ def menu_label(s):
         return f"{icon_for(None)} {s['name']} — noch leer"
     return (f"{icon_for(s['pct'])} {s['name']} — {s['pct']}% "
             f"({fmt(s['total'])} / {fmt(s['window'])})")
+
+
+def session_callbacks(sessions, reveal):
+    """[(Label, Callback|None)] fürs Dropdown.
+
+    Callback None heißt: die Zeile bleibt inert. Das trifft den Degraded-Modus
+    und Sessions ohne procStart — dort ist nicht belegt, dass die PID noch
+    dieser Session gehört, und ein Klick holte im Zweifel ein fremdes Fenster
+    nach vorn. Dieselbe Zurückhaltung, aus der _notify() im Degraded-Modus
+    schweigt.
+
+    Eigene Funktion, damit die Verdrahtung ohne rumps-Objekte prüfbar bleibt:
+    hier lauert late binding. Ohne die Default-Argumente teilten sich alle
+    Lambdas die Schleifenvariable, und jede Zeile öffnete das Fenster der
+    zuletzt gebauten Session — ein Klick, ein Fenster kommt nach vorn,
+    ununterscheidbar vom Erfolg."""
+    entries = []
+    for s in sessions:
+        pid, proc_start = s.get("pid"), s.get("proc_start")
+        cb = None
+        if not s.get("degraded") and pid is not None and proc_start:
+            cb = lambda _sender, p=pid, ps=proc_start: reveal(p, ps)
+        entries.append((menu_label(s), cb))
+    return entries
 
 
 def fmt(n):
@@ -357,8 +501,30 @@ class Runway(rumps.App):
         value = "--" if top["pct"] is None else f"{top['pct']}%"
         self.title = f"{icon_for(top['pct'])} {value}{count}"
 
-        self._rebuild_menu([rumps.MenuItem(menu_label(s)) for s in sessions])
+        self._rebuild_menu([rumps.MenuItem(label, callback=cb)
+                            for label, cb in session_callbacks(sessions, self._reveal)])
         self._notify(sessions)
+
+    def _reveal(self, pid, proc_start):
+        # Nebenläufig, und das ist keine Kür: ein AppleEvent blockiert, solange
+        # der Automation-Freigabedialog offen steht. Synchron im Main-Thread
+        # hieße Menüleiste eingefroren — und der Timeout würde den Dialog
+        # abwürgen, bevor der Nutzer entschieden hat.
+        threading.Thread(target=self._reveal_worker,
+                         args=(pid, proc_start), daemon=True).start()
+
+    def _reveal_worker(self, pid, proc_start):
+        result = reveal_terminal(pid, proc_start)
+        if result != "ok":
+            call_after(self._reveal_failed, result)
+
+    def _reveal_failed(self, result):
+        # rumps.alert statt rumps.notification: Runway steht nicht in
+        # com.apple.ncprefs, und rumps' Delegate implementiert
+        # userNotificationCenter:shouldPresentNotification: nicht — macOS
+        # unterdrückt Mitteilungen der Vordergrund-App also stillschweigend.
+        # Ein Alert zeichnet die App selbst und kann nicht verschluckt werden.
+        rumps.alert(title="Runway", message=REVEAL_MESSAGES[result])
 
     def _rebuild_menu(self, items):
         self.menu.clear()

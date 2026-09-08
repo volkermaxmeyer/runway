@@ -693,3 +693,229 @@ def test_unverifiable_session_still_triggers_the_contradiction(tmp_path, monkeyp
     monkeypatch.setattr(runway, "running_procs", lambda: _alive(100))
     write_status(tmp_path, 100, "sid-a", proc_start=None)
     assert runway.live_registered_sessions() == 1
+
+
+# --- v1.5.0: Klick auf eine Session-Zeile holt ihr Terminal-Fenster nach vorn ---
+
+# Echte `ps -o tty=,lstart=`-Ausgabe, per `od -c` abgenommen. Die Polsterung ist
+# der Punkt: `ps` füllt die tty-Spalte rechts auf und hängt hinter lstart noch
+# vier Leerzeichen an. Eine Implementierung mit rstrip("\n") bestünde eine
+# Fixture ohne diese Leerzeichen und lieferte real "/dev/ttys000 " — ein Pfad,
+# der nie einen Tab trifft. Genau die Falle des v1.4.3-Bugs.
+PS_TTY_LINE = "ttys000  Fri Sep  4 07:13:14 2026    \n"
+PS_NO_TTY_LINE = "??       Fri Sep  4 07:10:21 2026    \n"
+TTY_PSTART = "Fri Sep  4 07:13:14 2026"
+
+
+def _two_call_stub(ps_out=PS_TTY_LINE, osa_out="ok\n", osa_exc=None, calls=None):
+    """Stub für beide check_output-Aufrufe von reveal_terminal.
+
+    Muss verzweigen: ps und osascript laufen über denselben gepatchten Namen.
+    Ein `lambda *a, **k: ps_out` beantwortete auch osascript mit der tty-Zeile
+    und ließe Tests aus dem falschen Grund umfallen."""
+    def fake(*args, **kwargs):
+        if calls is not None:
+            calls.append((args, kwargs))
+        if args[0][0] == runway.PS_BIN:
+            return ps_out
+        if osa_exc is not None:
+            raise osa_exc
+        return osa_out
+    return fake
+
+
+def test_terminal_tty_strips_ps_column_padding(monkeypatch):
+    monkeypatch.setattr(runway.subprocess, "check_output",
+                        lambda *a, **k: PS_TTY_LINE)
+    assert runway.terminal_tty(1360, TTY_PSTART) == "/dev/ttys000"
+
+
+def test_terminal_tty_rejects_recycled_pid(monkeypatch):
+    # Der Klick-Pfad muss die Zuordnung PID→Session genauso belegen wie die
+    # Anzeige (find_active_sessions, Zeile 273). Ein zweiter PID-Konsument, der
+    # sie nur glaubt, holte im Zweifel ein fremdes Fenster nach vorn — und das
+    # sähe exakt wie Erfolg aus.
+    monkeypatch.setattr(runway.subprocess, "check_output",
+                        lambda *a, **k: PS_TTY_LINE)
+    assert runway.terminal_tty(1360, "Tue Sep  8 15:12:42 2026") is None
+
+
+def test_terminal_tty_none_without_controlling_terminal(monkeypatch):
+    monkeypatch.setattr(runway.subprocess, "check_output",
+                        lambda *a, **k: PS_NO_TTY_LINE)
+    assert runway.terminal_tty(1, "Fri Sep  4 07:10:21 2026") is None
+
+
+@pytest.mark.parametrize("exc", [
+    OSError("boom"),
+    subprocess.TimeoutExpired(["/bin/ps"], 5),
+    subprocess.CalledProcessError(1, ["/bin/ps"]),
+])
+def test_terminal_tty_returns_none_when_ps_fails(monkeypatch, exc):
+    def fake(*a, **k):
+        raise exc
+    monkeypatch.setattr(runway.subprocess, "check_output", fake)
+    assert runway.terminal_tty(1360, TTY_PSTART) is None
+
+
+def test_terminal_tty_asks_ps_in_utc_c_locale(monkeypatch):
+    # procStart steht in der Statusdatei genau in diesem Format. Ohne LC_ALL/TZ
+    # verglichen wir zwei verschiedene Schreibweisen derselben Zeit.
+    seen = {}
+    def fake(*args, **kwargs):
+        seen.update(kwargs)
+        seen["argv"] = args[0]
+        return PS_TTY_LINE
+    monkeypatch.setattr(runway.subprocess, "check_output", fake)
+    runway.terminal_tty(1360, TTY_PSTART)
+    assert seen["env"]["LC_ALL"] == "C"
+    assert seen["env"]["TZ"] == "UTC"
+    assert seen["argv"][0] == runway.PS_BIN
+    assert seen["timeout"] == runway.SUBPROCESS_TIMEOUT
+
+
+def test_reveal_terminal_ok(monkeypatch):
+    monkeypatch.setattr(runway.subprocess, "check_output", _two_call_stub())
+    assert runway.reveal_terminal(1360, TTY_PSTART) == "ok"
+
+
+def test_reveal_terminal_notfound(monkeypatch):
+    monkeypatch.setattr(runway.subprocess, "check_output",
+                        _two_call_stub(osa_out="notfound\n"))
+    assert runway.reveal_terminal(1360, TTY_PSTART) == "notfound"
+
+
+def test_reveal_terminal_denied_when_automation_is_blocked(monkeypatch):
+    # Verweigerte Freigabe ist mit zwei Klicks behoben, "kein Terminal-Tab" ist
+    # Normalbetrieb. Beides in einen Text zu werfen wäre der v1.4.4-Fehler.
+    exc = subprocess.CalledProcessError(1, ["/usr/bin/osascript"])
+    exc.stderr = "execution error: Not authorized to send Apple events to Terminal. (-1743)"
+    monkeypatch.setattr(runway.subprocess, "check_output",
+                        _two_call_stub(osa_exc=exc))
+    assert runway.reveal_terminal(1360, TTY_PSTART) == "denied"
+
+
+def test_reveal_terminal_skips_osascript_without_tty(monkeypatch):
+    calls = []
+    monkeypatch.setattr(runway.subprocess, "check_output",
+                        _two_call_stub(ps_out=PS_NO_TTY_LINE, calls=calls))
+    assert runway.reveal_terminal(1, "Fri Sep  4 07:10:21 2026") == "notfound"
+    assert [c[0][0][0] for c in calls] == [runway.PS_BIN]
+
+
+def test_reveal_terminal_hands_the_script_to_osascript_on_stdin(monkeypatch):
+    # Das "-" ist zwingend: ohne es liest osascript das Argument als Dateinamen
+    # und bricht ab. Fällt beim Refactor sonst still weg.
+    calls = []
+    monkeypatch.setattr(runway.subprocess, "check_output",
+                        _two_call_stub(calls=calls))
+    runway.reveal_terminal(1360, TTY_PSTART)
+    args, kwargs = calls[-1]
+    assert args[0] == [runway.OSASCRIPT_BIN, "-", "/dev/ttys000"]
+    assert kwargs["input"] == runway.REVEAL_SCRIPT
+    assert kwargs["text"] is True
+
+
+def test_session_callbacks_each_row_carries_its_own_pid():
+    # Die Falle, die keiner der isolierten Tests sieht: teilen sich die Lambdas
+    # die Schleifenvariable (late binding), öffnet jede Zeile das Fenster der
+    # zuletzt gebauten Session — ein Klick, ein Fenster kommt nach vorn,
+    # ununterscheidbar vom Erfolg.
+    seen = []
+    sessions = [
+        {"name": "a", "pct": 50, "total": 1, "window": 2, "pid": 100,
+         "proc_start": "PS-A", "degraded": False},
+        {"name": "b", "pct": 10, "total": 1, "window": 2, "pid": 200,
+         "proc_start": "PS-B", "degraded": False},
+    ]
+    entries = runway.session_callbacks(sessions, lambda *a: seen.append(a))
+    for _label, cb in entries:
+        cb(object())
+    assert seen == [(100, "PS-A"), (200, "PS-B")]
+
+
+def test_session_callbacks_stay_inert_in_degraded_mode():
+    # Ohne Prozessliste stehen ungeprüfte Karteileichen im Menü. Deren PID kann
+    # längst neu vergeben sein — ein Klick holte dann ein fremdes Fenster nach
+    # vorn. Dieselbe Begründung, aus der _notify() im Degraded-Modus schweigt.
+    sessions = [{"name": "a", "pct": None, "total": None, "window": None,
+                 "pid": 100, "proc_start": "PS-A", "degraded": True}]
+    assert [cb for _label, cb in runway.session_callbacks(sessions, lambda *a: None)] == [None]
+
+
+def test_session_callbacks_stay_inert_without_proc_start():
+    sessions = [{"name": "a", "pct": None, "total": None, "window": None,
+                 "pid": 100, "proc_start": None, "degraded": False}]
+    assert [cb for _label, cb in runway.session_callbacks(sessions, lambda *a: None)] == [None]
+
+
+def test_session_callbacks_keep_the_menu_label():
+    sessions = [{"name": "a", "pct": 50, "total": 1_000, "window": 2_000,
+                 "pid": 100, "proc_start": "PS-A", "degraded": False}]
+    labels = [label for label, _cb in runway.session_callbacks(sessions, lambda *a: None)]
+    assert labels == [runway.menu_label(sessions[0])]
+
+
+def test_find_active_carries_pid_and_proc_start(tmp_path, monkeypatch):
+    monkeypatch.setattr(runway, "running_claude_procs", lambda: _alive(100))
+    write_status(tmp_path, 100, "sid-a")
+    write_log(tmp_path, "sid-a", 100_000)
+    got = runway.find_active_sessions()
+    assert (got[0]["pid"], got[0]["proc_start"]) == (100, PSTART)
+
+
+def test_reveal_starts_the_work_off_the_main_thread(monkeypatch):
+    # Ein AppleEvent blockiert, solange der Freigabedialog offen steht. Synchron
+    # im Main-Thread hieße: Menüleiste eingefroren, und der Timeout killt den
+    # Dialog, bevor der Nutzer entschieden hat.
+    started = {}
+    class FakeThread:
+        def __init__(self, target=None, args=(), daemon=None):
+            started["args"] = args
+            started["daemon"] = daemon
+        def start(self):
+            started["started"] = True
+    monkeypatch.setattr(runway.threading, "Thread", FakeThread)
+    stub = types.SimpleNamespace(_reveal_worker=lambda *a: None)
+    runway.Runway._reveal(stub, 100, "PS-A")
+    assert started["args"] == (100, "PS-A")
+    assert started["daemon"] is True
+    assert started["started"] is True
+
+
+def test_reveal_worker_stays_silent_on_success(monkeypatch):
+    monkeypatch.setattr(runway, "reveal_terminal", lambda *a: "ok")
+    calls = []
+    monkeypatch.setattr(runway, "call_after", lambda *a: calls.append(a))
+    stub = types.SimpleNamespace(_reveal_failed=lambda *a: None)
+    runway.Runway._reveal_worker(stub, 100, "PS-A")
+    assert calls == []
+
+
+def test_reveal_worker_reports_failure_on_the_main_thread(monkeypatch):
+    monkeypatch.setattr(runway, "reveal_terminal", lambda *a: "notfound")
+    calls = []
+    monkeypatch.setattr(runway, "call_after", lambda *a: calls.append(a))
+    stub = types.SimpleNamespace(_reveal_failed=lambda *a: None)
+    runway.Runway._reveal_worker(stub, 100, "PS-A")
+    assert len(calls) == 1
+    assert calls[0][1] == "notfound"
+
+
+@pytest.mark.parametrize("result", ["notfound", "denied"])
+def test_reveal_failed_alerts_instead_of_notifying(monkeypatch, result):
+    # rumps.notification erreicht diese App nachweislich nicht: Runway steht
+    # nicht in com.apple.ncprefs, und macOS unterdrückt Mitteilungen der
+    # Vordergrund-App. rumps.alert zeichnet die App selbst.
+    seen = []
+    monkeypatch.setattr(runway.rumps, "alert", lambda *a, **k: seen.append(k))
+    runway.Runway._reveal_failed(types.SimpleNamespace(), result)
+    assert len(seen) == 1
+
+
+def test_reveal_failed_names_the_cause():
+    # Zwei Ursachen, zwei Texte. Die eine ist mit zwei Klicks behoben, die
+    # andere ist Normalbetrieb — ein gemeinsamer Text zeigte dauerhaft auf die
+    # falsche Ursache.
+    assert runway.REVEAL_MESSAGES["notfound"] != runway.REVEAL_MESSAGES["denied"]
+    assert "Automatisierung" in runway.REVEAL_MESSAGES["denied"]

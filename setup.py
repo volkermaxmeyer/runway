@@ -7,8 +7,12 @@ OPTIONS = {
         "CFBundleName": "Runway",
         "CFBundleDisplayName": "Runway",
         "CFBundleIdentifier": "com.volkermaxmeyer.runway",
-        "CFBundleShortVersionString": "1.4.6",
+        "CFBundleShortVersionString": "1.5.0",
         "LSUIElement": True,  # Menubar-App: kein Dock-Icon
+        # Pflicht, damit macOS die Automation-Freigabe überhaupt anbietet.
+        "NSAppleEventsUsageDescription":
+            "Runway holt das Terminal-Fenster einer laufenden "
+            "Claude-Code-Session nach vorn.",
     },
     "packages": ["rumps"],
 }
