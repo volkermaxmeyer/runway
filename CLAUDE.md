@@ -57,7 +57,7 @@ Do **not** rebuild the log path from `cwd`. The encoding rule (`[^A-Za-z0-9] →
 
 ## Versioning
 
-- V1 was called "token-tracker" (AI Makers Club, Week 002); since V1.1 (2026-07-04) it's "Runway". Releases are git-tagged (`vX.Y.Z`) and pushed. Version numbers stay tied to runtime behaviour: tests-only or docs-only changes get **no** bump.
+- V1 was called "token-tracker" (AI Makers Club, Week 002); since V1.1 (2026-07-04) it's "Runway". Releases are git-tagged (`vX.Y.Z`), pushed, **and published as a GitHub Release** — `gh release create vX.Y.Z --title "vX.Y.Z — <what changed>" --notes …`. The tag alone is not the release: the README's release badge reads GitHub Releases, so a pushed tag without one leaves the project looking stuck at the previous version. That happened with v1.5.0 and v1.5.1, both tagged and pushed while the badge still said v1.4.6. Notes follow the shape of the existing ones — what changed, what was missed, what it cost — not a changelog line. Version numbers stay tied to runtime behaviour: tests-only or docs-only changes get **no** bump.
 
 ## How this gets built
 
