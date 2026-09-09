@@ -38,22 +38,22 @@ def check_deployed_version():
     """Bundle-Version gegen setup.py — die einzige Quelle der Wahrheit."""
     m = re.search(r'"CFBundleShortVersionString":\s*"([^"]+)"', SETUP.read_text())
     if not m:
-        print(f"{SKIP} Version in setup.py nicht gefunden — Prüfung übersprungen")
+        print(f"{SKIP} No version found in setup.py — check skipped")
         return None
     expected = m.group(1)
 
     plist = BUNDLE / "Contents" / "Info.plist"
     if not plist.exists():
-        print(f"{SKIP} Keine installierte App unter {BUNDLE} — Prüfung übersprungen")
+        print(f"{SKIP} No installed app at {BUNDLE} — check skipped")
         return None
     with open(plist, "rb") as f:
         installed = plistlib.load(f).get("CFBundleShortVersionString")
 
     if installed == expected:
-        print(f"{OK} Version {installed} im Bundle = setup.py")
+        print(f"{OK} Version {installed} in the bundle = setup.py")
         return True
-    print(f"{FAIL} Bundle zeigt {installed}, setup.py sagt {expected}")
-    print("    Der Deploy fehlt oder ist älter als die Quelle → make install")
+    print(f"{FAIL} Bundle says {installed}, setup.py says {expected}")
+    print("    The deploy is missing or older than the source → make install")
     return False
 
 
@@ -65,7 +65,7 @@ def check_sessions_are_seen():
     aus den Rohdaten hergeleitet."""
     procs = runway.running_procs()
     if procs is None:
-        print(f"{SKIP} Prozessliste nicht lesbar — Prüfung übersprungen")
+        print(f"{SKIP} Process list unreadable — check skipped")
         return None
 
     expected = {}
@@ -83,8 +83,8 @@ def check_sessions_are_seen():
         expected[sid] = (st.get("name") or sid[:8], pid)
 
     if not expected:
-        print(f"{SKIP} Keine laufende Claude-Code-Session — nichts zu prüfen")
-        print("    Aussagekräftig wird der Test erst mit mindestens einer offenen Session.")
+        print(f"{SKIP} No Claude Code session running — nothing to check")
+        print("    This check only means something with at least one session open.")
         return None
 
     seen = {s["sid"] for s in runway.find_active_sessions()}
@@ -92,14 +92,14 @@ def check_sessions_are_seen():
 
     if not missing:
         n = len(expected)
-        print(f"{OK} {n} laufende Session{'s' if n != 1 else ''}, "
-              f"{n} erkannt")
+        print(f"{OK} {n} session{'s' if n != 1 else ''} running, "
+              f"{n} detected")
         return True
 
-    print(f"{FAIL} {len(expected)} laufende Session(s), "
-          f"{len(expected) - len(missing)} erkannt")
+    print(f"{FAIL} {len(expected)} session(s) running, "
+          f"{len(expected) - len(missing)} detected")
     for name, pid in missing.values():
-        print(f"    {name} (PID {pid}) läuft, wird aber nicht angezeigt")
+        print(f"    {name} (PID {pid}) is running but not shown")
     return False
 
 
@@ -133,7 +133,7 @@ def check_terminal_tabs_are_reachable():
     ohnehin neu und lässt sich nur durch einen echten Klick im Menü belegen."""
     sessions = runway.find_active_sessions()
     if not sessions:
-        print(f"{SKIP} Keine laufende Session — Klick-Pfad nicht prüfbar")
+        print(f"{SKIP} No session running — click path not checkable")
         return None
 
     resolved = {}
@@ -145,24 +145,24 @@ def check_terminal_tabs_are_reachable():
             resolved[s["name"]] = tty
 
     if not resolved:
-        print(f"{FAIL} Keine der {len(sessions)} Session(s) löst eine tty auf")
-        print("    Signatur eines Parsing-Fehlers in terminal_tty() — `ps`")
-        print("    polstert seine Spalten, strip() ist Pflicht.")
+        print(f"{FAIL} None of the {len(sessions)} session(s) resolves a tty")
+        print("    Signature of a parsing bug in terminal_tty() — `ps` pads")
+        print("    its columns, so strip() is mandatory.")
         return False
 
     tabs = terminal_tabs()
     if tabs is None:
-        print(f"{SKIP} Terminal.app nicht abfragbar — Tab-Zuordnung ungeprüft")
-        print(f"    {len(resolved)} von {len(sessions)} Session(s) lösen eine tty auf.")
+        print(f"{SKIP} Terminal.app not queryable — tab mapping unchecked")
+        print(f"    {len(resolved)} of {len(sessions)} session(s) resolve a tty.")
         return None
 
     matched = {n: t for n, t in resolved.items() if t in tabs}
-    print(f"{OK} {len(matched)} von {len(sessions)} Session(s) einem "
-          f"Terminal-Tab zugeordnet")
+    print(f"{OK} {len(matched)} of {len(sessions)} session(s) mapped to a "
+          f"Terminal tab")
     for name, tty in resolved.items():
         if tty not in tabs:
-            print(f"    {name} ({tty}) läuft außerhalb von Terminal.app "
-                  f"— Klick meldet dort „nicht gefunden\"")
+            print(f"    {name} ({tty}) runs outside Terminal.app "
+                  f"— a click there reports \'not found\'")
     return True
 
 

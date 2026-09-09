@@ -33,18 +33,6 @@ def test_context_window_for(model, expected):
     assert runway.context_window_for(model) == expected
 
 
-# --- fmt ---
-
-@pytest.mark.parametrize("n,expected", [
-    (1_234_567, "1.234.567"),
-    (1_000_000, "1.000.000"),
-    (500, "500"),
-    (0, "0"),
-])
-def test_fmt(n, expected):
-    assert runway.fmt(n) == expected
-
-
 # --- Helfer ---
 
 def make_session(cwd="/Users/test/project", usage=None,
@@ -323,19 +311,20 @@ def _notify_stub():
 
 def test_notify_fires_above_red_threshold(monkeypatch):
     calls = []
-    monkeypatch.setattr(runway.rumps, "notification",
-                        lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(runway, "notify", lambda *a: calls.append(a))
+    # Name mit Anführungszeichen: er muss unverändert durchgereicht werden,
+    # sonst zerlegt er später das AppleScript.
     runway.Runway._notify(_notify_stub(),
-                          [{"sid": "s1", "name": "x", "pct": 95}])
+                          [{"sid": "s1", "name": 'proj "x"', "pct": 95}])
     assert len(calls) == 1
+    assert calls[0][0] == 'Runway · proj "x"'
 
 
 def test_notify_stays_silent_in_degraded_mode(monkeypatch):
     # Im Fallback weiß Runway nicht, welcher Ordner wirklich läuft — und ein
     # flackernder Fallback würde dieselbe Warnung immer wieder feuern.
     calls = []
-    monkeypatch.setattr(runway.rumps, "notification",
-                        lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(runway, "notify", lambda *a: calls.append(a))
     runway.Runway._notify(_notify_stub(),
                           [{"sid": "s1", "name": "x", "pct": 95,
                             "degraded": True}])
@@ -565,17 +554,17 @@ def test_read_session_without_cwd_still_reports_usage(tmp_path):
 
 def test_menu_label_uses_session_name(tmp_path):
     s = {"name": "proj-a-7d", "pct": 24, "total": 240_000, "window": 1_000_000}
-    assert runway.menu_label(s) == "● proj-a-7d — 24% (240.000 / 1.000.000)"
+    assert runway.menu_label(s) == "● proj-a-7d — 24% of 1M"
 
 
 def test_menu_label_for_session_without_pct(tmp_path):
     s = {"name": "proj-a-7f", "pct": None, "total": None, "window": None}
-    assert runway.menu_label(s) == "○ proj-a-7f — noch leer"
+    assert runway.menu_label(s) == "○ proj-a-7f — empty so far"
 
 
 def test_notify_skips_sessions_without_pct(monkeypatch):
     calls = []
-    monkeypatch.setattr(runway.rumps, "notification", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(runway, "notify", lambda *a: calls.append(a))
     runway.Runway._notify(_notify_stub(), [{"sid": "s1", "name": "x", "pct": None}])
     assert calls == []
 
@@ -583,7 +572,7 @@ def test_notify_skips_sessions_without_pct(monkeypatch):
 def test_notify_tracks_thresholds_per_session_id(monkeypatch):
     # Zwei Sessions im selben Ordner dürfen sich die Schwelle nicht teilen.
     calls = []
-    monkeypatch.setattr(runway.rumps, "notification", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(runway, "notify", lambda *a: calls.append(a))
     stub = _notify_stub()
     runway.Runway._notify(stub, [{"sid": "s1", "name": "a", "pct": 95},
                                  {"sid": "s2", "name": "b", "pct": 95}])
@@ -663,12 +652,12 @@ def test_unrecognized_counts_all_affected_sessions(tmp_path, monkeypatch):
 
 def test_broken_menu_lines_singular_and_plural():
     assert runway.broken_menu_lines(1) == [
-        "⚠️ Erkennung gestört",
-        "1 Session läuft, wird nicht angezeigt",
+        "⚠️ Detection broken",
+        "1 session is running but not shown",
     ]
     assert runway.broken_menu_lines(3) == [
-        "⚠️ Erkennung gestört",
-        "3 Sessions laufen, werden nicht angezeigt",
+        "⚠️ Detection broken",
+        "3 sessions are running but not shown",
     ]
 
 
@@ -918,4 +907,94 @@ def test_reveal_failed_names_the_cause():
     # andere ist Normalbetrieb — ein gemeinsamer Text zeigte dauerhaft auf die
     # falsche Ursache.
     assert runway.REVEAL_MESSAGES["notfound"] != runway.REVEAL_MESSAGES["denied"]
-    assert "Automatisierung" in runway.REVEAL_MESSAGES["denied"]
+    assert "Automation" in runway.REVEAL_MESSAGES["denied"]
+
+
+# --- v1.5.1: Mitteilungen laufen über osascript ---
+
+def test_notify_hands_title_and_message_to_osascript_as_arguments():
+    # Belegt, warum argv und nicht Interpolation: ein Session-Name mit
+    # Anführungszeichen erzeugt im Skripttext einen AppleScript-Syntaxfehler
+    # (real geprüft: "-2740"), als Argument geht er unverändert durch.
+    calls = []
+    import unittest.mock as mock
+    with mock.patch.object(runway.subprocess, "check_output",
+                           side_effect=lambda *a, **k: calls.append((a, k)) or ""):
+        runway.notify('obsidian "4f" 🔴', "Context 80% full")
+    args, kwargs = calls[0]
+    assert args[0] == [runway.OSASCRIPT_BIN, "-", 'obsidian "4f" 🔴', "Context 80% full"]
+    assert kwargs["input"] == runway.NOTIFY_SCRIPT
+    assert kwargs["text"] is True
+
+
+@pytest.mark.parametrize("exc", [
+    OSError("boom"),
+    subprocess.TimeoutExpired(["/usr/bin/osascript"], 5),
+    subprocess.CalledProcessError(1, ["/usr/bin/osascript"]),
+])
+def test_notify_survives_a_broken_osascript(monkeypatch, caplog, exc):
+    # Eine gescheiterte Warnung darf den Poll nicht abreißen lassen — sonst
+    # bliebe die Menüleiste beim letzten Wert stehen, ohne Hinweis.
+    def fake(*a, **k):
+        raise exc
+    monkeypatch.setattr(runway.subprocess, "check_output", fake)
+    with caplog.at_level(logging.WARNING, logger="runway"):
+        runway.notify("Runway", "Context 80% full")
+    assert caplog.records
+
+
+def test_notify_script_takes_its_text_from_arguments():
+    # Steht der Text im Skript statt in argv, ist die Escaping-Falle zurück.
+    assert "item 1 of argv" in runway.NOTIFY_SCRIPT
+    assert "item 2 of argv" in runway.NOTIFY_SCRIPT
+
+
+def test_notify_names_runway_in_the_title():
+    # Die Mitteilung erscheint unter dem Symbol des Skripteditors — ohne
+    # "Runway" im Titel wäre nicht erkennbar, woher die Warnung kommt.
+    calls = []
+    import unittest.mock as mock
+    with mock.patch.object(runway, "notify", lambda *a: calls.append(a)):
+        runway.Runway._notify(_notify_stub(),
+                              [{"sid": "s1", "name": "vault", "pct": 95}])
+    assert calls[0][0] == "Runway · vault"
+
+
+def test_notify_recommends_compact_not_clear():
+    # /clear wirft die Sitzung weg, /compact verdichtet sie und behält die
+    # Arbeit. Bei Platzmangel ist das der richtige Rat.
+    calls = []
+    import unittest.mock as mock
+    with mock.patch.object(runway, "notify", lambda *a: calls.append(a)):
+        runway.Runway._notify(_notify_stub(),
+                              [{"sid": "s1", "name": "vault", "pct": 95}])
+    assert "/compact" in calls[0][1]
+    assert "/clear" not in calls[0][1]
+    # Wortlaut festgenagelt: ein Mitteilungs-Banner zeigt rund zwei Zeilen,
+    # längerer Text wird abgeschnitten.
+    assert calls[0][1] == "Context 95% full — /compact to free space"
+
+
+# --- v1.5.1: Fenstergröße statt absoluter Tokenzahl ---
+
+@pytest.mark.parametrize("n,expected", [
+    (1_000_000, "1M"),
+    (200_000, "200K"),
+    (2_000_000, "2M"),
+    (500, "500"),
+])
+def test_fmt_window(n, expected):
+    assert runway.fmt_window(n) == expected
+
+
+def test_menu_label_shows_the_window_so_a_wrong_model_is_visible():
+    # Kennt context_window_for() ein Modell nicht, fällt es auf 200K zurück und
+    # der Prozentsatz wird zu hoch. Die Fenstergröße ist die einzige Stelle, an
+    # der das auffällt — ohne sie sähe der Fehlerfall aus wie ein echter hoher
+    # Stand.
+    unknown = {"name": "neu", "pct": 84, "total": 168_000,
+               "window": runway.DEFAULT_CONTEXT_WINDOW}
+    known = {"name": "neu", "pct": 84, "total": 840_000, "window": 1_000_000}
+    assert runway.menu_label(unknown) == "🔴 neu — 84% of 200K"
+    assert runway.menu_label(known) == "🔴 neu — 84% of 1M"
+    assert runway.menu_label(unknown) != runway.menu_label(known)

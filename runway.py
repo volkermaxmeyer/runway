@@ -67,14 +67,39 @@ REVEAL_SCRIPT = """on run argv
 end run
 """
 
+# Mitteilungen laufen seit 1.5.1 über osascript, nicht über rumps.
+#
+# Der Grund ist gemessen, nicht vermutet: rumps nutzt NSUserNotification, seit
+# macOS 10.14 veraltet. Auf 26.6 kommen die Warnungen zwar bis in die
+# Mitteilungs-Datenbank (drei Zustellungen am 7.9.2026, Inhalt „Kontext bei
+# 60%"), werden aber nie angezeigt — und `com.volkermaxmeyer.runway` fehlt in
+# com.apple.ncprefs, steht also nicht einmal in den Systemeinstellungen, wo man
+# sie einschalten könnte. Die moderne API verweigert sich rundheraus:
+# UNUserNotificationCenter antwortet mit UNErrorCodeNotificationsNotAllowed.
+# Beides hat dieselbe Wurzel wie der Automation-Dialog nach jedem Deploy — das
+# Bundle ist ad-hoc signiert und hat keine stabile Identität.
+#
+# osascript hat die Identität, die Runway fehlt. Der Preis: die Mitteilung
+# erscheint unter dem Skripteditor. Wer dessen Mitteilungen abschaltet, legt
+# damit auch diese Warnungen still — bewusst in Kauf genommen, dokumentiert in
+# README und oben in diesem File. Die Menüleiste bleibt der Kanal, der nicht
+# ausfallen kann.
+#
+# Text als Argument, nicht im Skript: ein Session-Name mit Anführungszeichen
+# erzeugt sonst einen AppleScript-Syntaxfehler (-2740, real geprüft).
+NOTIFY_SCRIPT = """on run argv
+    display notification (item 2 of argv) with title (item 1 of argv)
+end run
+"""
+
 # Zwei Ursachen, zwei Texte. Die eine ist mit zwei Klicks behoben, die andere
 # ist Normalbetrieb ohne Handlungsbedarf — ein gemeinsamer Text zeigte dauerhaft
 # auf die falsche Ursache. Genau der Fehler, gegen den 1.4.4 gebaut wurde.
 REVEAL_MESSAGES = {
-    "notfound": "Diese Session läuft nicht in einem Terminal.app-Tab — "
-                "etwa in tmux, iTerm oder VS Code.",
-    "denied": "Runway darf Terminal nicht steuern. Freigeben unter "
-              "Systemeinstellungen → Datenschutz & Sicherheit → Automatisierung.",
+    "notfound": "This session is not running in a Terminal.app tab — "
+                "it may be in tmux, iTerm or VS Code.",
+    "denied": "Runway is not allowed to control Terminal. Grant it under "
+              "System Settings → Privacy & Security → Automation.",
 }
 
 # `ps -Ao pid=,lstart=,comm=` liefert drei Felder fester Ordnung. Die Breite der
@@ -305,7 +330,7 @@ def reveal_terminal(pid, proc_start):
         err = e.stderr or ""
         if TCC_DENIED in err:
             return "denied"
-        log.warning("osascript fehlgeschlagen: %s", err.strip())
+        log.warning("osascript failed: %s", err.strip())
         return "notfound"
     except (OSError, subprocess.SubprocessError) as e:
         # Bewusst nicht `except Exception` — wie in _ps_rows(). Achtung: die
@@ -313,9 +338,25 @@ def reveal_terminal(pid, proc_start):
         # Pfad nicht, denn rumps fängt jede Exception aus einem Menü-Callback ab
         # und schreibt sie auf ein stderr, das bei einem per Login-Item
         # gestarteten Bundle niemand liest. Deshalb hier überall log.warning.
-        log.warning("osascript nicht ausführbar: %s", e)
+        log.warning("could not run osascript: %s", e)
         return "notfound"
     return "ok" if out.strip() == "ok" else "notfound"  # osascript hängt \n an
+
+
+def notify(title, message):
+    """Schwellenwarnung auf den Bildschirm bringen. Siehe NOTIFY_SCRIPT für den
+    Grund, warum das nicht über rumps läuft.
+
+    Scheitert bewusst leise: eine nicht zustellbare Warnung darf den Poll nicht
+    abreißen lassen, sonst bliebe die Menüleiste ohne Hinweis beim letzten Wert
+    stehen — ein stiller Ausfall, um einen sichtbaren zu melden."""
+    try:
+        subprocess.check_output(
+            [OSASCRIPT_BIN, "-", title, message], input=NOTIFY_SCRIPT,
+            text=True, stderr=subprocess.PIPE, timeout=SUBPROCESS_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        log.warning("could not deliver notification: %s", e)
 
 
 def live_registered_sessions():
@@ -357,9 +398,9 @@ def broken_menu_lines(n):
 
     Das Menüleisten-Zeichen (● ?) sagt nur "hier stimmt etwas nicht"; die
     Erklärung muss ohne den Kontext von heute verständlich bleiben."""
-    detail = ("1 Session läuft, wird nicht angezeigt" if n == 1
-              else f"{n} Sessions laufen, werden nicht angezeigt")
-    return ["⚠️ Erkennung gestört", detail]
+    detail = ("1 session is running but not shown" if n == 1
+              else f"{n} sessions are running but not shown")
+    return ["⚠️ Detection broken", detail]
 
 
 def find_active_sessions():
@@ -372,7 +413,7 @@ def find_active_sessions():
     if degraded:
         # Ohne Prozessliste bleibt nur die Registrierung — die kann Karteileichen
         # enthalten. Lieber eine tote Session zu viel als gar keine Anzeige.
-        log.warning("Prozess-Erkennung fehlgeschlagen — Statusdateien ungeprüft")
+        log.warning("process detection failed — status files unverified")
 
     sessions = []
     for st in read_status_files():
@@ -427,9 +468,9 @@ def icon_for(pct):
 
 def menu_label(s):
     if s["pct"] is None:
-        return f"{icon_for(None)} {s['name']} — noch leer"
+        return f"{icon_for(None)} {s['name']} — empty so far"
     return (f"{icon_for(s['pct'])} {s['name']} — {s['pct']}% "
-            f"({fmt(s['total'])} / {fmt(s['window'])})")
+            f"of {fmt_window(s['window'])}")
 
 
 def session_callbacks(sessions, reveal):
@@ -456,8 +497,19 @@ def session_callbacks(sessions, reveal):
     return entries
 
 
-def fmt(n):
-    return f"{n:,}".replace(",", ".")
+def fmt_window(n):
+    """Kontextfenster kurz: 1_000_000 → "1M", 200_000 → "200K".
+
+    Die Größe steht im Menü, weil sie die einzige Stelle ist, an der ein nicht
+    erkanntes Modell auffällt: context_window_for() fällt dann auf 200K zurück
+    und der Prozentsatz wird zu hoch — eine Session bei echten 15 % zeigte 75 %.
+    Ohne diese Angabe wäre der Fehlerfall von einem echten hohen Stand nicht zu
+    unterscheiden. Beim nächsten neuen Claude-Modell ist das der Hinweis."""
+    if n % 1_000_000 == 0:
+        return f"{n // 1_000_000}M"
+    if n % 1_000 == 0:
+        return f"{n // 1_000}K"
+    return str(n)
 
 
 def app_version():
@@ -493,7 +545,7 @@ class Runway(rumps.App):
                     [rumps.MenuItem(line) for line in broken_menu_lines(unseen)])
             else:
                 self.title = "● --"
-                self._rebuild_menu([rumps.MenuItem("Keine aktive Session")])
+                self._rebuild_menu([rumps.MenuItem("No active session")])
             return
 
         top = sessions[0]
@@ -553,15 +605,11 @@ class Runway(rumps.App):
             last = self._thresholds.get(s["sid"])
             if s["pct"] >= THRESHOLD_RED and last != THRESHOLD_RED:
                 self._thresholds[s["sid"]] = THRESHOLD_RED
-                rumps.notification(
-                    "Runway", s["name"],
-                    f"Kontext bei {s['pct']}% — /clear empfohlen", sound=False,
-                )
+                notify(f"Runway · {s['name']}",
+                       f"Context {s['pct']}% full — /compact to free space")
             elif THRESHOLD_YELLOW <= s["pct"] < THRESHOLD_RED and last is None:
                 self._thresholds[s["sid"]] = THRESHOLD_YELLOW
-                rumps.notification(
-                    "Runway", s["name"], f"Kontext bei {s['pct']}%", sound=False,
-                )
+                notify(f"Runway · {s['name']}", f"Context {s['pct']}% full")
             elif s["pct"] < THRESHOLD_YELLOW and last is not None:
                 del self._thresholds[s["sid"]]
 

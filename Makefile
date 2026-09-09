@@ -16,7 +16,7 @@ install: build
 	ditto $(APP) $(DEST)
 	touch $(DEST)               # ditto behält altes Bundle-Datum → sonst cached macOS das alte Icon
 	open $(DEST)
-	@echo "✓ Runway installiert → $(DEST)"
+	@echo "✓ Runway installed → $(DEST)"
 	@-$(VENV)/python smoke_test.py
 
 build: clean
