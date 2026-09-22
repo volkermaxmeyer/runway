@@ -7,7 +7,7 @@ OPTIONS = {
         "CFBundleName": "Runway",
         "CFBundleDisplayName": "Runway",
         "CFBundleIdentifier": "com.volkermaxmeyer.runway",
-        "CFBundleShortVersionString": "1.5.1",
+        "CFBundleShortVersionString": "1.6.0",
         "LSUIElement": True,  # Menubar-App: kein Dock-Icon
         # Pflicht, damit macOS die Automation-Freigabe überhaupt anbietet.
         "NSAppleEventsUsageDescription":

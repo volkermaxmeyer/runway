@@ -817,7 +817,8 @@ def test_session_callbacks_each_row_carries_its_own_pid():
         {"name": "b", "pct": 10, "total": 1, "window": 2, "pid": 200,
          "proc_start": "PS-B", "degraded": False},
     ]
-    entries = runway.session_callbacks(sessions, lambda *a: seen.append(a))
+    entries = runway.session_callbacks(sessions, lambda *a: seen.append(a),
+                                       lambda *a: None)
     for _label, cb in entries:
         cb(object())
     assert seen == [(100, "PS-A"), (200, "PS-B")]
@@ -829,19 +830,22 @@ def test_session_callbacks_stay_inert_in_degraded_mode():
     # vorn. Dieselbe Begründung, aus der _notify() im Degraded-Modus schweigt.
     sessions = [{"name": "a", "pct": None, "total": None, "window": None,
                  "pid": 100, "proc_start": "PS-A", "degraded": True}]
-    assert [cb for _label, cb in runway.session_callbacks(sessions, lambda *a: None)] == [None]
+    assert [cb for _label, cb in runway.session_callbacks(
+        sessions, lambda *a: None, lambda *a: None)] == [None]
 
 
 def test_session_callbacks_stay_inert_without_proc_start():
     sessions = [{"name": "a", "pct": None, "total": None, "window": None,
                  "pid": 100, "proc_start": None, "degraded": False}]
-    assert [cb for _label, cb in runway.session_callbacks(sessions, lambda *a: None)] == [None]
+    assert [cb for _label, cb in runway.session_callbacks(
+        sessions, lambda *a: None, lambda *a: None)] == [None]
 
 
 def test_session_callbacks_keep_the_menu_label():
     sessions = [{"name": "a", "pct": 50, "total": 1_000, "window": 2_000,
                  "pid": 100, "proc_start": "PS-A", "degraded": False}]
-    labels = [label for label, _cb in runway.session_callbacks(sessions, lambda *a: None)]
+    labels = [label for label, _cb in runway.session_callbacks(
+        sessions, lambda *a: None, lambda *a: None)]
     assert labels == [runway.menu_label(sessions[0])]
 
 
@@ -866,27 +870,29 @@ def test_reveal_starts_the_work_off_the_main_thread(monkeypatch):
             started["started"] = True
     monkeypatch.setattr(runway.threading, "Thread", FakeThread)
     stub = types.SimpleNamespace(_reveal_worker=lambda *a: None)
-    runway.Runway._reveal(stub, 100, "PS-A")
-    assert started["args"] == (100, "PS-A")
+    opener = lambda *a: "ok"
+    runway.Runway._in_background(stub, opener, 100, "PS-A")
+    assert started["args"] == (opener, 100, "PS-A")
     assert started["daemon"] is True
     assert started["started"] is True
 
 
 def test_reveal_worker_stays_silent_on_success(monkeypatch):
-    monkeypatch.setattr(runway, "reveal_terminal", lambda *a: "ok")
     calls = []
     monkeypatch.setattr(runway, "call_after", lambda *a: calls.append(a))
     stub = types.SimpleNamespace(_reveal_failed=lambda *a: None)
-    runway.Runway._reveal_worker(stub, 100, "PS-A")
+    seen = []
+    runway.Runway._reveal_worker(stub, lambda *a: seen.append(a) or "ok",
+                                 100, "PS-A")
+    assert seen == [(100, "PS-A")]
     assert calls == []
 
 
 def test_reveal_worker_reports_failure_on_the_main_thread(monkeypatch):
-    monkeypatch.setattr(runway, "reveal_terminal", lambda *a: "notfound")
     calls = []
     monkeypatch.setattr(runway, "call_after", lambda *a: calls.append(a))
     stub = types.SimpleNamespace(_reveal_failed=lambda *a: None)
-    runway.Runway._reveal_worker(stub, 100, "PS-A")
+    runway.Runway._reveal_worker(stub, lambda *a: "notfound", 100, "PS-A")
     assert len(calls) == 1
     assert calls[0][1] == "notfound"
 
@@ -998,3 +1004,287 @@ def test_menu_label_shows_the_window_so_a_wrong_model_is_visible():
     assert runway.menu_label(unknown) == "🔴 neu — 84% of 200K"
     assert runway.menu_label(known) == "🔴 neu — 84% of 1M"
     assert runway.menu_label(unknown) != runway.menu_label(known)
+
+
+# --- v1.6.0: Wo die Session läuft ---
+
+DESKTOP_ID = "local_c11d4052-d62d-4822-8cd3-d1044704a833"
+
+
+@pytest.fixture(autouse=True)
+def forbid_real_open(monkeypatch):
+    """Kein Test darf je die echte Desktop-App ansteuern: ein durchgerutschter
+    Aufruf holte mitten im Testlauf ein Fenster nach vorn. Literal statt
+    runway.OPEN_BIN, damit die Sperre nicht an der Konstante hängt, die sie
+    bewacht."""
+    real = subprocess.check_output
+    def guard(*args, **kwargs):
+        if args and args[0] and args[0][0] == "/usr/bin/open":
+            raise AssertionError("test tried to run the real /usr/bin/open")
+        return real(*args, **kwargs)
+    monkeypatch.setattr(runway.subprocess, "check_output", guard)
+
+
+@pytest.mark.parametrize("entrypoint,expected", [
+    ("cli", "terminal"),
+    # Ältere Claude-Code-Versionen schreiben das Feld nicht. Was nicht gemeldet
+    # wird, bleibt Terminal — sonst stünde plötzlich jede alte Session als
+    # "other" im Menü.
+    (None, "terminal"),
+    ("", "terminal"),
+    ("claude-desktop", "desktop"),
+    ("claude-desktop-3p", "desktop-3p"),
+    ("claude-vscode", "editor"),
+    ("sdk-cli", "script"),
+    ("sdk-ts", "script"),
+    ("sdk-py", "script"),
+    ("local-agent", "other"),
+    ("something-new", "other"),
+])
+def test_surface_maps_entrypoints(entrypoint, expected):
+    assert runway.surface(entrypoint) == expected
+
+
+def _row(name="a", pct=24, **extra):
+    s = {"name": name, "pct": pct, "total": 240_000, "window": 1_000_000}
+    s.update(extra)
+    return s
+
+
+@pytest.mark.parametrize("extra,suffix", [
+    ({}, ""),
+    ({"entrypoint": "cli"}, ""),
+    # Leer darf kein hängendes " · " erzeugen.
+    ({"entrypoint": None}, ""),
+    ({"entrypoint": ""}, ""),
+    ({"entrypoint": "claude-desktop"}, " · Desktop"),
+    ({"entrypoint": "claude-desktop-3p"}, " · Desktop"),
+    ({"entrypoint": "claude-vscode"}, " · Editor"),
+    ({"entrypoint": "sdk-cli"}, " · Script"),
+    ({"entrypoint": "local-agent"}, " · other"),
+])
+def test_menu_label_marks_where_the_session_runs(extra, suffix):
+    # Anlass: 4 Terminal-Tabs offen, Runway zeigte 6 — zwei liefen in der
+    # Desktop-App. Terminal ist der Normalfall und bleibt unmarkiert.
+    assert runway.menu_label(_row(**extra)) == f"● a — 24% of 1M{suffix}"
+
+
+def test_menu_label_marks_an_empty_desktop_session_too():
+    s = _row(pct=None, total=None, window=None, entrypoint="claude-desktop")
+    assert runway.menu_label(s) == "○ a — empty so far · Desktop"
+
+
+def test_find_active_carries_where_the_session_runs(tmp_path, monkeypatch):
+    monkeypatch.setattr(runway, "running_claude_procs", lambda: _alive(100, 200))
+    write_status(tmp_path, 100, "sid-a", entrypoint="claude-desktop",
+                 hostSessionId=DESKTOP_ID)
+    write_status(tmp_path, 200, "sid-b")  # ältere Version: beide Felder fehlen
+    write_log(tmp_path, "sid-a", 200_000)
+    write_log(tmp_path, "sid-b", 100_000)
+    got = {s["pid"]: (s["entrypoint"], s["host_session_id"])
+           for s in runway.find_active_sessions()}
+    assert got == {100: ("claude-desktop", DESKTOP_ID), 200: (None, None)}
+
+
+def _click_row(pid, entrypoint=None, host=None, degraded=False,
+               proc_start=PSTART):
+    return {"name": f"s{pid}", "pct": 10, "total": 1, "window": 2, "pid": pid,
+            "proc_start": proc_start, "degraded": degraded,
+            "entrypoint": entrypoint, "host_session_id": host}
+
+
+def test_session_callbacks_send_desktop_rows_to_the_desktop_app():
+    # Zwei Desktop-Zeilen mit verschiedenen Kennungen, keine davon als letzte:
+    # teilten sich die Lambdas die Schleifenvariable, öffnete jede Zeile die
+    # zuletzt gebaute Session — und das sähe in der App wie Erfolg aus.
+    terminal, desktop = [], []
+    sessions = [
+        _click_row(100, "claude-desktop", "local_aaa"),
+        _click_row(200, "cli"),
+        _click_row(300, "claude-desktop", "local_bbb"),
+        _click_row(400),
+    ]
+    entries = runway.session_callbacks(sessions,
+                                       lambda *a: terminal.append(a),
+                                       lambda *a: desktop.append(a))
+    for _label, cb in entries:
+        cb(object())
+    assert desktop == [("local_aaa",), ("local_bbb",)]
+    assert terminal == [(200, PSTART), (400, PSTART)]
+
+
+def test_session_callbacks_keep_everything_else_on_the_terminal_path():
+    # Desktop mit Drittanbieter-Backend: die App sperrt Deep-Links dort selbst,
+    # und `open` meldete trotzdem Erfolg — ein Klick ohne jede Wirkung. Der
+    # Terminal-Pfad endet dagegen sichtbar bei "notfound". Dasselbe für Editor
+    # und Skripte. Eine cli-Zeile mit hostSessionId (geerbte Variable) bleibt
+    # Terminal: entscheidend ist der Ort, nicht das Vorhandensein einer Kennung.
+    terminal, desktop = [], []
+    sessions = [
+        _click_row(100, "claude-desktop-3p", "local_aaa"),
+        _click_row(200, "claude-vscode"),
+        _click_row(300, "sdk-cli"),
+        _click_row(400, "cli", "local_bbb"),
+        _click_row(500, "local-agent"),
+    ]
+    entries = runway.session_callbacks(sessions,
+                                       lambda *a: terminal.append(a),
+                                       lambda *a: desktop.append(a))
+    for _label, cb in entries:
+        cb(object())
+    assert desktop == []
+    assert [pid for pid, _ in terminal] == [100, 200, 300, 400, 500]
+
+
+@pytest.mark.parametrize("row", [
+    _click_row(100, "claude-desktop", "local_aaa", degraded=True),
+    _click_row(100, "claude-desktop", "local_aaa", proc_start=None),
+])
+def test_session_callbacks_desktop_rows_follow_the_same_guard(row):
+    # Der Desktop-Sprung braucht pid und procStart selbst nicht. Die Regel gilt
+    # trotzdem für alle Zeilen: im Degraded-Modus steht im Menü womöglich eine
+    # Karteileiche, und "eine Zeile ist klickbar, die andere nicht" wäre aus
+    # dem Menü heraus nicht zu verstehen.
+    entries = runway.session_callbacks([row], lambda *a: None, lambda *a: None)
+    assert [cb for _label, cb in entries] == [None]
+
+
+def _open_stub(calls, exc=None):
+    def fake(*args, **kwargs):
+        calls.append((args, kwargs))
+        if exc is not None:
+            raise exc
+        return ""
+    return fake
+
+
+def test_open_desktop_session_hands_the_link_to_open(monkeypatch):
+    calls = []
+    monkeypatch.setattr(runway.subprocess, "check_output", _open_stub(calls))
+    assert runway.open_desktop_session(DESKTOP_ID) == "ok"
+    args, kwargs = calls[0]
+    # Absoluter Pfad aus demselben Grund wie PS_BIN: py2app erbt keinen PATH.
+    assert args[0] == ["/usr/bin/open",
+                       f"claude://code/continue?session={DESKTOP_ID}"]
+    assert kwargs["timeout"] == runway.SUBPROCESS_TIMEOUT
+
+
+def test_open_desktop_session_accepts_the_longest_id_the_app_does(monkeypatch):
+    calls = []
+    monkeypatch.setattr(runway.subprocess, "check_output", _open_stub(calls))
+    assert runway.open_desktop_session("local_" + "a" * 64) == "ok"
+
+
+@pytest.mark.parametrize("host_id", [
+    None,
+    "",
+    "local_",
+    # "last" nimmt die App an und öffnet die *jüngste* Session — die falsche,
+    # und es sähe aus wie Erfolg.
+    "last",
+    # Pythons `$` passt auch vor einem abschließenden Zeilenumbruch, das `$`
+    # der App nicht. Deshalb fullmatch.
+    "local_abc\n",
+    "local_" + "a" * 65,
+    "local_x&session=last",
+    # Eine CLI-sessionId ist keine Desktop-Kennung.
+    "8b4cad53-026e-412e-8d82-27122d1ac554",
+])
+def test_open_desktop_session_refuses_ids_the_app_would_misread(monkeypatch, host_id):
+    calls = []
+    monkeypatch.setattr(runway.subprocess, "check_output", _open_stub(calls))
+    assert runway.open_desktop_session(host_id) == "notfound"
+    assert calls == []
+
+
+@pytest.mark.parametrize("exc", [
+    OSError("boom"),
+    subprocess.TimeoutExpired(["/usr/bin/open"], 5),
+    subprocess.CalledProcessError(1, ["/usr/bin/open"]),
+])
+def test_open_desktop_session_reports_a_failed_open(monkeypatch, caplog, exc):
+    monkeypatch.setattr(runway.subprocess, "check_output", _open_stub([], exc))
+    with caplog.at_level(logging.WARNING, logger="runway"):
+        assert runway.open_desktop_session(DESKTOP_ID) == "desktop_failed"
+    assert caplog.records
+
+
+def test_every_click_result_has_a_message(monkeypatch):
+    # Ein Ergebnis ohne Text wäre ein KeyError in einem rumps-Callback — rumps
+    # schluckt ihn, und der Klick bliebe ohne jede Reaktion. Deshalb laufen
+    # hier die echten Rückgabewerte beider Öffner durch _reveal_failed.
+    results = set()
+    monkeypatch.setattr(runway.subprocess, "check_output",
+                        _open_stub([], OSError("boom")))
+    results.add(runway.open_desktop_session(DESKTOP_ID))
+    results.add(runway.open_desktop_session("last"))
+    monkeypatch.setattr(runway.subprocess, "check_output",
+                        _two_call_stub(ps_out=PS_NO_TTY_LINE))
+    results.add(runway.reveal_terminal(1, "Fri Sep  4 07:10:21 2026"))
+    exc = subprocess.CalledProcessError(1, ["/usr/bin/osascript"])
+    exc.stderr = "Not authorized to send Apple events to Terminal. (-1743)"
+    monkeypatch.setattr(runway.subprocess, "check_output",
+                        _two_call_stub(osa_exc=exc))
+    results.add(runway.reveal_terminal(1360, TTY_PSTART))
+    assert results == {"desktop_failed", "notfound", "denied"}
+    seen = []
+    monkeypatch.setattr(runway.rumps, "alert", lambda *a, **k: seen.append(k))
+    for r in results:
+        runway.Runway._reveal_failed(types.SimpleNamespace(), r)
+    assert len(seen) == len(results)
+
+
+def test_notfound_names_both_places_runway_can_reach():
+    # Seit 1.6.0 landen hier auch Editor-, Skript- und Drittanbieter-Desktop-
+    # Sessions. Der Text muss sagen, wohin Runway springen *kann* — der alte
+    # nannte nur Terminal.app und wäre bei einer Desktop-Zeile falsch gewesen.
+    msg = runway.REVEAL_MESSAGES["notfound"]
+    assert "Terminal.app" in msg
+    assert "Claude Desktop" in msg
+
+
+def test_desktop_failure_is_told_apart_from_notfound():
+    assert (runway.REVEAL_MESSAGES["desktop_failed"]
+            != runway.REVEAL_MESSAGES["notfound"])
+    assert "Claude Desktop" in runway.REVEAL_MESSAGES["desktop_failed"]
+
+
+def test_reveal_runs_the_terminal_opener_in_background():
+    seen = []
+    stub = types.SimpleNamespace(_in_background=lambda *a: seen.append(a))
+    runway.Runway._reveal(stub, 100, "PS-A")
+    assert seen == [(runway.reveal_terminal, 100, "PS-A")]
+
+
+def test_open_desktop_runs_the_desktop_opener_in_background():
+    seen = []
+    stub = types.SimpleNamespace(_in_background=lambda *a: seen.append(a))
+    runway.Runway._open_desktop(stub, DESKTOP_ID)
+    assert seen == [(runway.open_desktop_session, DESKTOP_ID)]
+
+
+def test_update_wires_each_row_to_its_own_opener(monkeypatch):
+    # Die Verdrahtung in update() prüft sonst niemand: beide Öffner auf
+    # _reveal gelegt, bestünde jeder Test oben — und jeder Desktop-Klick endete
+    # bei "notfound".
+    sessions = [_click_row(100, "claude-desktop", DESKTOP_ID),
+                _click_row(200, "cli")]
+    monkeypatch.setattr(runway, "find_active_sessions", lambda: sessions)
+    class FakeItem:
+        def __init__(self, title, callback=None):
+            self.title, self.callback = title, callback
+    monkeypatch.setattr(runway.rumps, "MenuItem", FakeItem)
+    items, terminal, desktop = [], [], []
+    stub = types.SimpleNamespace(
+        title=None,
+        _rebuild_menu=items.extend,
+        _notify=lambda s: None,
+        _reveal=lambda *a: terminal.append(a),
+        _open_desktop=lambda *a: desktop.append(a),
+    )
+    runway.Runway.update(stub, None)
+    for item in items:
+        item.callback(item)
+    assert desktop == [(DESKTOP_ID,)]
+    assert terminal == [(200, PSTART)]
+    assert items[0].title.endswith(" · Desktop")

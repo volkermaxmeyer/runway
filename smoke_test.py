@@ -8,12 +8,13 @@ entstanden ist — wie `ps` formatiert, wo Claude Code installiert ist, welche
 Sprache ein GUI-Prozess erbt. 65 grüne Tests und eine blinde Menüleiste waren am
 6. August gleichzeitig wahr.
 
-Dieser Test stellt deshalb genau die drei Fragen, die die Suite nicht stellen
+Dieser Test stellt deshalb genau die vier Fragen, die die Suite nicht stellen
 kann, und zwar gegen den echten Rechner:
 
   1. Läuft die Version, die gerade gebaut wurde?   (fängt Drift wie in V1.2.3)
   2. Sieht Runway, was tatsächlich läuft?          (fängt V1.4.1, V1.4.3, V1.4.4)
   3. Findet der Klick-Pfad die Terminal-Tabs?      (fängt V1.5.0-Parsing-Fehler)
+  4. Hat jede Desktop-Session ein Sprungziel?      (fängt ein umbenanntes Feld)
 
 Exit 1 bei rotem Ergebnis, damit `make smoke` skriptbar bleibt. `make install`
 ruft ihn bewusst so auf, dass ein Fehlschlag den Deploy nicht abbricht: Die
@@ -131,9 +132,13 @@ def check_terminal_tabs_are_reachable():
     verantwortliche App, nicht Runway. Geprüft werden Skript und Zuordnung —
     **nicht** Runways eigene TCC-Freigabe. Die verfällt bei jedem `make install`
     ohnehin neu und lässt sich nur durch einen echten Klick im Menü belegen."""
-    sessions = runway.find_active_sessions()
+    # Nur Terminal-Sessions: Desktop-, Editor- und Skript-Sessions haben kein
+    # Kontroll-Terminal. Bis 1.6.0 zählten sie mit, und liefen nur Desktop-
+    # Sessions, meldete diese Prüfung fälschlich einen Parsing-Fehler.
+    sessions = [s for s in runway.find_active_sessions()
+                if runway.surface(s.get("entrypoint")) == "terminal"]
     if not sessions:
-        print(f"{SKIP} No session running — click path not checkable")
+        print(f"{SKIP} No Terminal session running — click path not checkable")
         return None
 
     resolved = {}
@@ -166,9 +171,67 @@ def check_terminal_tabs_are_reachable():
     return True
 
 
+def check_desktop_sessions_have_a_link():
+    """Kommt für jede laufende Desktop-Session eine gültige Kennung im Menü an?
+
+    Die Erwartung stammt aus den rohen Statusdateien, geprüft wird, was
+    `find_active_sessions()` daraus macht. Andersherum — nur dessen Ausgabe
+    lesen — wäre ein vertipptes Feld dort nicht rot, sondern „keine
+    Desktop-Session, übersprungen".
+
+    Ehrlich zur Aussagekraft: geprüft wird die Form der Kennung, nicht ob die
+    App den Link annimmt. Das belegt nur ein echter Klick — und den löst dieser
+    Test bewusst nicht aus, sonst holte jedes `make install` die App nach vorn."""
+    procs = runway.running_procs()
+    if procs is None:
+        print(f"{SKIP} Process list unreadable — Desktop link check skipped")
+        return None
+
+    expected = {}
+    for st in runway.read_status_files():
+        if st.get("kind", "interactive") != "interactive":
+            continue
+        if runway.surface(st.get("entrypoint")) != "desktop":
+            continue
+        sid, pid = st.get("sessionId"), st.get("pid")
+        if not sid or pid is None:
+            continue
+        lstart = procs.get(str(pid))
+        if lstart is None or st.get("procStart") != lstart:
+            continue  # Karteileiche oder neu vergebene PID
+        expected[sid] = st.get("name") or sid[:8]
+
+    if not expected:
+        print(f"{SKIP} No Claude Desktop session running — link check skipped")
+        return None
+
+    shown = {s["sid"]: s for s in runway.find_active_sessions()}
+    broken = []
+    for sid, name in expected.items():
+        s = shown.get(sid)
+        if s is None:
+            broken.append((name, "not shown"))
+        elif runway.surface(s.get("entrypoint")) != "desktop":
+            broken.append((name, "not recognised as Desktop"))
+        elif not runway.DESKTOP_SESSION_ID.fullmatch(s.get("host_session_id") or ""):
+            broken.append((name, f"no valid session link ({s.get('host_session_id')!r})"))
+
+    if not broken:
+        n = len(expected)
+        print(f"{OK} {n} Claude Desktop session{'s' if n != 1 else ''} "
+              f"with a valid session link")
+        return True
+    print(f"{FAIL} {len(broken)} of {len(expected)} Claude Desktop session(s) "
+          f"cannot be jumped to")
+    for name, why in broken:
+        print(f"    {name}: {why}")
+    return False
+
+
 def main():
     results = [check_deployed_version(), check_sessions_are_seen(),
-               check_terminal_tabs_are_reachable()]
+               check_terminal_tabs_are_reachable(),
+               check_desktop_sessions_have_a_link()]
     return 1 if False in results else 0
 
 

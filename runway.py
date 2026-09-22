@@ -95,12 +95,50 @@ end run
 # Zwei Ursachen, zwei Texte. Die eine ist mit zwei Klicks behoben, die andere
 # ist Normalbetrieb ohne Handlungsbedarf — ein gemeinsamer Text zeigte dauerhaft
 # auf die falsche Ursache. Genau der Fehler, gegen den 1.4.4 gebaut wurde.
+# Seit 1.6.0 landen bei "notfound" auch Editor-, Skript- und Drittanbieter-
+# Desktop-Sessions; der Text sagt deshalb, wohin Runway springen *kann*.
 REVEAL_MESSAGES = {
-    "notfound": "This session is not running in a Terminal.app tab — "
-                "it may be in tmux, iTerm or VS Code.",
+    "notfound": "Runway can only jump to Terminal.app tabs and Claude Desktop "
+                "sessions. This one runs elsewhere — tmux, iTerm or an "
+                "editor, for example.",
     "denied": "Runway is not allowed to control Terminal. Grant it under "
               "System Settings → Privacy & Security → Automation.",
+    "desktop_failed": "Claude Desktop did not respond to the link for this "
+                      "session.",
 }
+
+# Wo eine Session läuft, meldet Claude Code als `entrypoint` in der Statusdatei.
+# Fehlt das Feld (ältere Versionen), gilt Terminal — der Normalfall, der im Menü
+# unmarkiert bleibt. `claude-desktop-3p` ist eigens aufgeführt: die Desktop-App
+# sperrt Deep-Links, sobald ein Drittanbieter-Backend konfiguriert ist, und
+# `open` meldete trotzdem Erfolg. Deshalb bekommt es das Etikett, nicht den Sprung.
+SURFACES = {
+    "cli": "terminal",
+    "claude-desktop": "desktop",
+    "claude-desktop-3p": "desktop-3p",
+    "claude-vscode": "editor",   # VS Code, Cursor, Windsurf — nicht unterscheidbar
+    "sdk-cli": "script",         # `claude -p` registriert sich als interactive
+    "sdk-ts": "script",
+    "sdk-py": "script",
+}
+SURFACE_SUFFIX = {
+    "terminal": "",
+    "desktop": "Desktop",
+    "desktop-3p": "Desktop",
+    "editor": "Editor",
+    "script": "Script",
+    "other": "other",
+}
+
+# Deep-Link der Desktop-App auf eine laufende Session. Die Kennung ist
+# `hostSessionId` aus der Statusdatei; das Muster ist dasselbe, mit dem die App
+# den Parameter prüft. Wörtlich übernommen, bis auf eine Stelle: die App nimmt
+# auch "last" an und öffnet dann die *jüngste* Session — die falsche, und es sähe
+# aus wie Erfolg. fullmatch statt `$`: Pythons `$` passt auch vor einem
+# abschließenden Zeilenumbruch.
+OPEN_BIN = "/usr/bin/open"
+DESKTOP_URL = "claude://code/continue?session={}"
+DESKTOP_SESSION_ID = re.compile(r"local_[A-Za-z0-9-]{1,64}")
 
 # `ps -Ao pid=,lstart=,comm=` liefert drei Felder fester Ordnung. Die Breite der
 # PID-Spalte richtet sich nach der größten PID des Systems, der Zeitstempel ist
@@ -343,6 +381,28 @@ def reveal_terminal(pid, proc_start):
     return "ok" if out.strip() == "ok" else "notfound"  # osascript hängt \n an
 
 
+def open_desktop_session(host_id):
+    """Öffnet eine Session in der Claude-Desktop-App.
+
+    "ok" | "notfound" | "desktop_failed". Ehrlich zur Aussagekraft: "ok" heißt
+    nur, dass `open` den Link übergeben hat. Ist der Deep-Link serverseitig
+    abgeschaltet oder hat die App kein Fenster offen, passiert nichts, und
+    `open` meldet trotzdem Erfolg — erkennbar wäre das nur über das Log der App,
+    eine weitere undokumentierte Abhängigkeit."""
+    if not isinstance(host_id, str) or not DESKTOP_SESSION_ID.fullmatch(host_id):
+        return "notfound"  # ohne gültige Kennung kein Sprungziel
+    try:
+        subprocess.check_output(
+            [OPEN_BIN, DESKTOP_URL.format(host_id)], text=True,
+            stderr=subprocess.PIPE, timeout=SUBPROCESS_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        # Wie in reveal_terminal(): rumps schluckt Exceptions aus Menü-Callbacks.
+        log.warning("could not open Claude Desktop link: %s", e)
+        return "desktop_failed"
+    return "ok"
+
+
 def notify(title, message):
     """Schwellenwarnung auf den Bildschirm bringen. Siehe NOTIFY_SCRIPT für den
     Grund, warum das nicht über rumps läuft.
@@ -445,6 +505,10 @@ def find_active_sessions():
             # sagt, wo zu suchen ist, procStart belegt, dass sie noch stimmt.
             "pid": pid,
             "proc_start": st.get("procStart"),
+            # Wo die Session läuft, und für Desktop-Sessions deren Kennung in
+            # der App. Fehlen bei älteren Claude-Code-Versionen.
+            "entrypoint": st.get("entrypoint"),
+            "host_session_id": st.get("hostSessionId"),
             # pct None = läuft, hat aber noch keinen echten Turn (frisch oder /clear).
             "pct": data["pct"] if data else None,
             "total": data["total"] if data else None,
@@ -466,21 +530,38 @@ def icon_for(pct):
     return "●"
 
 
+def surface(entrypoint):
+    """Wo eine Session läuft — eine Zuordnung für Etikett, Klick und Rauchtest,
+    damit die drei nicht auseinanderlaufen."""
+    if not entrypoint:
+        return "terminal"
+    return SURFACES.get(entrypoint, "other")
+
+
 def menu_label(s):
+    suffix = SURFACE_SUFFIX[surface(s.get("entrypoint"))]
+    where = f" · {suffix}" if suffix else ""
     if s["pct"] is None:
-        return f"{icon_for(None)} {s['name']} — empty so far"
+        return f"{icon_for(None)} {s['name']} — empty so far{where}"
     return (f"{icon_for(s['pct'])} {s['name']} — {s['pct']}% "
-            f"of {fmt_window(s['window'])}")
+            f"of {fmt_window(s['window'])}{where}")
 
 
-def session_callbacks(sessions, reveal):
+def session_callbacks(sessions, reveal, open_desktop):
     """[(Label, Callback|None)] fürs Dropdown.
+
+    Desktop-Sessions gehen an open_desktop, alles andere an den Terminal-Pfad —
+    auch Editor, Skript und Unbekanntes: dort endet der Klick sichtbar bei
+    "notfound" statt still.
 
     Callback None heißt: die Zeile bleibt inert. Das trifft den Degraded-Modus
     und Sessions ohne procStart — dort ist nicht belegt, dass die PID noch
     dieser Session gehört, und ein Klick holte im Zweifel ein fremdes Fenster
     nach vorn. Dieselbe Zurückhaltung, aus der _notify() im Degraded-Modus
-    schweigt.
+    schweigt. Der Desktop-Sprung braucht pid und procStart selbst nicht; die
+    Regel gilt trotzdem für alle Zeilen, weil im Degraded-Modus womöglich eine
+    Karteileiche im Menü steht und "manche Zeilen klickbar, andere nicht" aus
+    dem Menü heraus nicht zu verstehen wäre.
 
     Eigene Funktion, damit die Verdrahtung ohne rumps-Objekte prüfbar bleibt:
     hier lauert late binding. Ohne die Default-Argumente teilten sich alle
@@ -492,7 +573,10 @@ def session_callbacks(sessions, reveal):
         pid, proc_start = s.get("pid"), s.get("proc_start")
         cb = None
         if not s.get("degraded") and pid is not None and proc_start:
-            cb = lambda _sender, p=pid, ps=proc_start: reveal(p, ps)
+            if surface(s.get("entrypoint")) == "desktop":
+                cb = lambda _sender, h=s.get("host_session_id"): open_desktop(h)
+            else:
+                cb = lambda _sender, p=pid, ps=proc_start: reveal(p, ps)
         entries.append((menu_label(s), cb))
     return entries
 
@@ -554,19 +638,27 @@ class Runway(rumps.App):
         self.title = f"{icon_for(top['pct'])} {value}{count}"
 
         self._rebuild_menu([rumps.MenuItem(label, callback=cb)
-                            for label, cb in session_callbacks(sessions, self._reveal)])
+                            for label, cb in session_callbacks(
+                                sessions, self._reveal, self._open_desktop)])
         self._notify(sessions)
 
     def _reveal(self, pid, proc_start):
+        self._in_background(reveal_terminal, pid, proc_start)
+
+    def _open_desktop(self, host_id):
+        self._in_background(open_desktop_session, host_id)
+
+    def _in_background(self, opener, *args):
         # Nebenläufig, und das ist keine Kür: ein AppleEvent blockiert, solange
         # der Automation-Freigabedialog offen steht. Synchron im Main-Thread
         # hieße Menüleiste eingefroren — und der Timeout würde den Dialog
-        # abwürgen, bevor der Nutzer entschieden hat.
+        # abwürgen, bevor der Nutzer entschieden hat. Der Desktop-Pfad blockiert
+        # so nicht, läuft aber denselben Weg: ein Pfad für Rückmeldungen.
         threading.Thread(target=self._reveal_worker,
-                         args=(pid, proc_start), daemon=True).start()
+                         args=(opener, *args), daemon=True).start()
 
-    def _reveal_worker(self, pid, proc_start):
-        result = reveal_terminal(pid, proc_start)
+    def _reveal_worker(self, opener, *args):
+        result = opener(*args)
         if result != "ok":
             call_after(self._reveal_failed, result)
 
