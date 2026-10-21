@@ -157,6 +157,7 @@ CONTEXT_WINDOWS = [
 
 HEAD_BYTES = 65_536   # Dateianfang: hier steht isSidechain
 TAIL_BYTES = 262_144  # Dateiende: hier steht die letzte usage-Zeile
+MAX_TAIL_BYTES = 16_777_216  # Obergrenze fürs Zurücklesen, s. read_session()
 
 # Platzhalter-Nachricht, die Claude Code bei Unterbrechungen/Fehlern anhängt.
 # Sie trägt einen usage-Block mit lauter Nullen und würde sonst den letzten
@@ -191,18 +192,47 @@ def read_session(path):
     size = os.path.getsize(path)
     with open(path, "rb") as f:
         head = f.read(HEAD_BYTES)
-        if size > HEAD_BYTES + TAIL_BYTES:
-            f.seek(size - TAIL_BYTES)
-            tail = f.read()
-            tail = tail[tail.find(b"\n") + 1:]
-        else:
-            f.seek(0)
-            tail = f.read()
+        for data in parse_lines(head.decode("utf-8", errors="replace")):
+            if data.get("isSidechain"):
+                return None  # Subagenten-Log; der Glob hält sie schon fern, doppelt hält
 
-    for data in parse_lines(head.decode("utf-8", errors="replace")):
-        if data.get("isSidechain"):
-            return None  # Subagenten-Log; der Glob hält sie schon fern, doppelt hält
+        # Ein eingelesenes Bild oder die Anhänge nach /compact stehen als Zeilen
+        # von mehreren hundert KB bis 15 MB im Log und können das Leseende
+        # komplett füllen. Dann weiter zurücklesen, bis ein Signal auftaucht —
+        # im Normalfall bleibt es beim ersten Fenster.
+        window = TAIL_BYTES
+        while True:
+            whole = size <= HEAD_BYTES + window
+            if whole:
+                f.seek(0)
+                tail = f.read()
+            else:
+                f.seek(size - window)
+                tail = f.read()
+                tail = tail[tail.find(b"\n") + 1:]
+            total, model = last_signal(tail)
+            # Die Compact-Zeile nennt kein Modell; ohne den Turn davor fiele die
+            # Rechnung aufs 200K-Fenster zurück. Also auch dafür weiterlesen.
+            found = total is not None and model is not None
+            if found or whole or window >= MAX_TAIL_BYTES:
+                break
+            window *= 4
 
+    if not total:
+        return None  # kein echter Turn — nichts zu melden
+    window = context_window_for(model)
+    pct = min(int(total / window * 100), 100)
+    return {
+        "pct": pct,
+        "total": total,
+        "window": window,
+    }
+
+
+def last_signal(tail):
+    """(total, model) des letzten Signals im Stück: usage-Zeile oder
+    Compact-Grenze. (None, None), wenn keins darin steht; (total, None), wenn
+    nur eine Compact-Grenze darin steht — sie nennt kein Modell."""
     total = None
     model = None
     for data in parse_lines(tail.decode("utf-8", errors="replace")):
@@ -228,15 +258,7 @@ def read_session(path):
                 + usage.get("cache_read_input_tokens", 0)
             )
             model = msg.get("model", "")
-    if not total:
-        return None  # kein echter Turn — nichts zu melden
-    window = context_window_for(model)
-    pct = min(int(total / window * 100), 100)
-    return {
-        "pct": pct,
-        "total": total,
-        "window": window,
-    }
+    return total, model
 
 
 def read_status_files():

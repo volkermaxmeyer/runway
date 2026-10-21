@@ -210,6 +210,73 @@ def test_read_session_head_tail_split(tmp_path, monkeypatch):
     assert runway.read_session(str(p))["total"] == 250_000
 
 
+def _small_windows(monkeypatch, tail=200, max_tail=10_000):
+    # Fenster künstlich verkleinern, damit winzige Fixtures die echten
+    # Größenverhältnisse (64 KB Kopf, 256 KB Ende, 16 MB Grenze) nachbilden.
+    monkeypatch.setattr(runway, "HEAD_BYTES", 60)
+    monkeypatch.setattr(runway, "TAIL_BYTES", tail)
+    monkeypatch.setattr(runway, "MAX_TAIL_BYTES", max_tail)
+
+
+def big_line(kind, size):
+    """Eine Logzeile ohne usage, z. B. ein eingelesenes Bild."""
+    return json.dumps({"type": kind, "message": {"content": [
+        {"type": "tool_result", "content": "x" * size}]}})
+
+
+def test_read_session_reads_back_past_huge_line(tmp_path, monkeypatch):
+    # Echter Fall vom 20.10.: ein eingelesener Screenshot steht als eine
+    # 650-KB-Zeile am Logende und füllt das ganze Leseende. Bis zum nächsten
+    # Turn zeigte eine 30-%-Session "empty so far".
+    _small_windows(monkeypatch)
+    p = tmp_path / "s.jsonl"
+    p.write_text(make_log("/proj/a", [
+        big_line("user", 20_000),  # ältere Session: Ganzlesen darf nie greifen
+        turn_line("claude-opus-5", {"input_tokens": 300_000}),
+        big_line("user", 1_000),
+    ]))
+    assert runway.read_session(str(p))["total"] == 300_000
+
+
+def test_read_session_reads_back_to_compact_boundary(tmp_path, monkeypatch):
+    # Nach /compact schreibt Claude Code oft über 256 KB Anhänge (Skills,
+    # Dateien), bevor der nächste Turn kommt — 20 von 54 echten Compacts.
+    # Wer dann nur weiter zurück nach usage sucht, landet beim Vor-Compact-Stand.
+    _small_windows(monkeypatch)
+    p = tmp_path / "s.jsonl"
+    p.write_text(make_log("/proj/a", [
+        big_line("user", 20_000),  # ältere Session: Ganzlesen darf nie greifen
+        turn_line("claude-opus-5", {"input_tokens": 900_000}),
+        big_line("user", 2_000),  # hält den Turn aus dem Fenster mit der Compact-Zeile
+        compact_line(30_000),
+        big_line("attachment", 300),
+    ]))
+    s = runway.read_session(str(p))
+    # Die Compact-Zeile nennt kein Modell. Ohne den Turn davor fiele die
+    # Rechnung aufs 200K-Fenster zurück und zeigte das Fünffache.
+    assert (s["total"], s["window"], s["pct"]) == (30_000, 1_000_000, 3)
+
+
+def test_max_tail_covers_largest_measured_gap():
+    # Gemessen am 21.10.2026 über 86 Logs aus 14 Tagen: der größte Abstand
+    # zwischen zwei usage-/Compact-Zeilen war 15,1 MB (ein tool_result).
+    # Eine kleinere Grenze lässt genau diese Sessions wieder leer aussehen.
+    assert runway.MAX_TAIL_BYTES >= 15_100_000
+
+
+def test_read_session_gives_up_at_max_tail(tmp_path, monkeypatch):
+    # Ohne Grenze läse ein Log ohne verwertbare Zeile bei jedem Poll komplett.
+    # Jenseits der Grenze bleibt die Session sichtbar leer, statt dass ein
+    # uralter Wert auftaucht.
+    _small_windows(monkeypatch, max_tail=800)
+    p = tmp_path / "s.jsonl"
+    p.write_text(make_log("/proj/a", [
+        turn_line("claude-opus-5", {"input_tokens": 300_000}),
+        big_line("user", 2_000),
+    ]))
+    assert runway.read_session(str(p)) is None
+
+
 # --- find_active_sessions ---
 
 
