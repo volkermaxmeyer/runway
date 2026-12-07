@@ -147,7 +147,9 @@ PS_PID = re.compile(r"\s*(\d+) ")
 LSTART_LEN = 24
 
 DEFAULT_CONTEXT_WINDOW = 200_000
+# Der erste Treffer gewinnt: Die genauere Modellangabe muss vor der Familie stehen.
 CONTEXT_WINDOWS = [
+    ("haiku-5-5", 1_000_000),
     ("haiku", 200_000),
     ("opus", 1_000_000),
     ("sonnet", 1_000_000),

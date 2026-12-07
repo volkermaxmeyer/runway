@@ -5,7 +5,7 @@ macOS menubar app: shows the context fill level of all active Claude Code sessio
 ## Structure
 
 - `runway.py` — the whole app (single file, rumps). Deliberately not split into modules: at ~300 lines that would be structure for its own sake.
-- `test_runway.py` — pytest regression net over the GUI-free logic (151 tests). The outside world (`SESSIONS_DIR`, `PROJECTS_DIR`, `running_claude_procs`, `subprocess`) is replaced via monkeypatch, so `runway.py` needs no dependency injection. An autouse fixture points **both** read directories at `tmp_path` — without it the suite would silently read the developer's real sessions and pass or fail depending on the machine. Fixtures are synthetic and inline — never commit real session logs, they leak local paths and project names into a public repo. A second autouse fixture makes any call to the real `/usr/bin/open` fail the test: a slipped call would pull the Claude Desktop app to the front in the middle of a test run.
+- `test_runway.py` — pytest regression net over the GUI-free logic (152 tests). The outside world (`SESSIONS_DIR`, `PROJECTS_DIR`, `running_claude_procs`, `subprocess`) is replaced via monkeypatch, so `runway.py` needs no dependency injection. An autouse fixture points **both** read directories at `tmp_path` — without it the suite would silently read the developer's real sessions and pass or fail depending on the machine. Fixtures are synthetic and inline — never commit real session logs, they leak local paths and project names into a public repo. A second autouse fixture makes any call to the real `/usr/bin/open` fail the test: a slipped call would pull the Claude Desktop app to the front in the middle of a test run.
 - `smoke_test.py` — the counterpart to the suite: runs against the **real** machine (`make smoke`, and automatically at the end of `make install`). Asks the four questions the suite structurally cannot: is the version in `/Applications` the one in `setup.py`, does Runway see the sessions that are verifiably running, does the click path resolve Terminal sessions to real Terminal tabs, and does every running Claude Desktop session reach the menu with a valid session link? The last one checks the link's form only — it never fires it, or every `make install` would pull the app to the front. Three outcomes — passed, failed, or skipped when no session is open; a skip must never read as a pass.
 - `setup.py` — py2app configuration; **the single source of truth for the version number**
 - `Makefile` — `make install` / `make test` / `make run` / `make icon`
@@ -55,7 +55,7 @@ Do **not** rebuild the log path from `cwd`. The encoding rule (`[^A-Za-z0-9] →
 
 ## Maintenance
 
-- **When new Claude models ship:** check/extend `CONTEXT_WINDOWS` in `runway.py`. Unknown models fall back conservatively to 200K (the displayed percent is then too high — noticeable, but harmless).
+- **When new Claude models ship:** check/extend `CONTEXT_WINDOWS` in `runway.py`. Unknown models fall back conservatively to 200K (the displayed percent is then too high — noticeable, but harmless). **A known family name is not enough:** Haiku 5.5 matched the `haiku` entry and inherited Haiku 4.5's 200K, although it has 1M (fixed in v1.6.3). Check each new version, not just each new name — `claude -p "ok" --model <id> --output-format json` reports the window Claude Code uses as `modelUsage.<id>.contextWindow`.
 - The calculation was validated against `/context` on 2026-07-04 (< 1 percentage point deviation).
 
 ## Versioning
