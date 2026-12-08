@@ -403,10 +403,11 @@ def test_notify_stays_silent_in_degraded_mode(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def isolate_dirs(tmp_path, monkeypatch):
-    """Schirmt beide gelesenen Verzeichnisse ab, damit kein Test je echte
+    """Schirmt alle gelesenen Orte ab, damit kein Test je echte
     lokale Daten sieht — sonst hinge die Suite am Zustand des Entwicklerrechners."""
     monkeypatch.setattr(runway, "SESSIONS_DIR", tmp_path / "sessions")
     monkeypatch.setattr(runway, "PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(runway, "SETTINGS_FILE", tmp_path / "settings.json")
 
 
 def write_status(tmp_path, pid, sid, cwd="/proj/a", name=None,
@@ -1356,3 +1357,58 @@ def test_update_wires_each_row_to_its_own_opener(monkeypatch):
     assert desktop == [(DESKTOP_ID,)]
     assert terminal == [(200, PSTART)]
     assert items[0].title.endswith(" · Desktop")
+
+
+# --- v1.6.4: Gemessen wird bis zum automatischen Zusammenfassen ---
+
+def _compact_case(tmp_path, monkeypatch, setting=None, version="2.1.339",
+                  model="claude-opus-5-5", total=328_017):
+    """Eine laufende Session samt Einstellungsdatei → (pct, window)."""
+    monkeypatch.setattr(runway, "running_claude_procs", lambda: _alive(100))
+    extra = {"version": version} if version else {}
+    write_status(tmp_path, 100, "sid-a", **extra)
+    write_log(tmp_path, "sid-a", total, model=model)
+    if setting is not None:
+        (tmp_path / "settings.json").write_text(json.dumps(
+            {"modelSettings": {model: {"autoCompactWindow": setting}}}))
+    s = runway.find_active_sessions()[0]
+    return s["pct"], s["window"]
+
+
+@pytest.mark.parametrize("setting", ["auto", None])
+def test_opus_5_5_on_auto_is_measured_against_400k(tmp_path, monkeypatch, setting):
+    # Der Fall vom 8.12.2026: Claude Code meldete rund 80 %, Runway 32 %.
+    assert _compact_case(tmp_path, monkeypatch, setting) == (82, 400_000)
+
+
+@pytest.mark.parametrize("version,window", [
+    ("2.1.334", 400_000),    # ab hier gilt "auto" als rund 400K
+    ("2.1.333", 1_000_000),
+    ("2.1.99", 1_000_000),   # als Text verglichen wäre 99 größer als 334
+    ("2.2.0", 400_000),
+    (None, 1_000_000),
+    ("kaputt", 1_000_000),
+])
+def test_auto_window_depends_on_the_version(tmp_path, monkeypatch, version, window):
+    assert _compact_case(tmp_path, monkeypatch, "auto", version)[1] == window
+
+
+@pytest.mark.parametrize("model,setting,window", [
+    ("claude-opus-5-5", 1_000_000, 1_000_000),    # fester Wert schlägt "auto"
+    ("claude-sonnet-5-5", 500_000, 500_000),      # gilt für jedes Modell
+    ("claude-haiku-4-5", 1_000_000, 200_000),     # nie größer als das Modell
+    ("claude-sonnet-5-5", "auto", 1_000_000),     # 400K nur bei Opus 5.5 gemessen
+    ("claude-sonnet-5-5", 0, 1_000_000),          # unbrauchbar, keine Division durch 0
+    ("claude-sonnet-5-5", True, 1_000_000),       # True ist in Python eine 1
+])
+def test_window_follows_the_setting(tmp_path, monkeypatch, model, setting, window):
+    assert _compact_case(tmp_path, monkeypatch, setting, model=model)[1] == window
+
+
+@pytest.mark.parametrize("content", [
+    "{halb geschrieben", "[]", '{"modelSettings": []}',
+    '{"modelSettings": {"claude-opus-5-5": null}}',
+])
+def test_unusable_settings_file_does_not_stop_the_display(tmp_path, monkeypatch, content):
+    (tmp_path / "settings.json").write_text(content)
+    assert _compact_case(tmp_path, monkeypatch) == (82, 400_000)

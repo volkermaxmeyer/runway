@@ -19,6 +19,8 @@ PROJECTS_DIR = Path.home() / ".claude" / "projects"
 # sessionId, cwd und Name. Sie ist die einzige verlässliche Verbindung von
 # Prozess zu Session-Log — der Prozess selbst hält sein Log nicht offen.
 SESSIONS_DIR = Path.home() / ".claude" / "sessions"
+# Hier steht je Modell, ab wann Claude Code von selbst zusammenfasst.
+SETTINGS_FILE = Path.home() / ".claude" / "settings.json"
 POLL_INTERVAL = 15
 THRESHOLD_YELLOW = 60
 THRESHOLD_RED = 80
@@ -157,6 +159,15 @@ CONTEXT_WINDOWS = [
     ("mythos", 1_000_000),
 ]
 
+# Claude Code fasst das Gespräch zusammen, bevor das Modellfenster voll ist, und
+# rechnet seine Prozentzahl gegen diese Grenze. Steht sie auf "auto", nennt das
+# Changelog ab 2.1.334 nur "near 400K"; der genaue Wert steht in keiner Datei.
+# Gemessen bei Opus 5.5: fünfmal bei 365–371K mitten in der Arbeit. Andere
+# Modelle sind nicht gemessen und bleiben deshalb beim Modellfenster.
+AUTO_COMPACT_WINDOW = 400_000
+AUTO_COMPACT_MODEL = "opus-5-5"
+AUTO_COMPACT_SINCE = (2, 1, 334)
+
 HEAD_BYTES = 65_536   # Dateianfang: hier steht isSidechain
 TAIL_BYTES = 262_144  # Dateiende: hier steht die letzte usage-Zeile
 MAX_TAIL_BYTES = 16_777_216  # Obergrenze fürs Zurücklesen, s. read_session()
@@ -179,6 +190,39 @@ def context_window_for(model):
     return DEFAULT_CONTEXT_WINDOW
 
 
+def read_compact_settings():
+    """{Modell: autoCompactWindow} aus den Claude-Einstellungen. Leer, wenn die
+    Datei fehlt oder unbrauchbar ist — die Anzeige darf daran nicht scheitern."""
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            models = json.load(f)["modelSettings"]
+        return {name: entry.get("autoCompactWindow")
+                for name, entry in models.items() if isinstance(entry, dict)}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def parse_version(version):
+    """"2.1.334" → (2, 1, 334). () bei allem anderen, also älter als jede Version."""
+    try:
+        return tuple(int(part) for part in version.split("."))
+    except (AttributeError, ValueError):
+        return ()
+
+
+def effective_window(model, version, compact_settings):
+    """Das Fenster, gegen das gemessen wird: bis zum automatischen Zusammenfassen,
+    nie größer als das Modellfenster."""
+    window = context_window_for(model)
+    setting = compact_settings.get(model)
+    if type(setting) is int and setting > 0:  # nicht isinstance: True wäre auch int
+        return min(setting, window)
+    if (AUTO_COMPACT_MODEL in (model or "").lower()
+            and parse_version(version) >= AUTO_COMPACT_SINCE):
+        return AUTO_COMPACT_WINDOW
+    return window
+
+
 def parse_lines(chunk):
     for line in chunk.splitlines():
         try:
@@ -187,7 +231,7 @@ def parse_lines(chunk):
             continue
 
 
-def read_session(path):
+def read_session(path, version=None, compact_settings=None):
     """Füllstand einer Session-Datei. Identität und Name liefert die Statusdatei;
     hier zählt nur noch das letzte Signal — eine echte usage-Zeile oder eine
     Compact-Grenze. None = kein verwertbarer Turn."""
@@ -222,7 +266,7 @@ def read_session(path):
 
     if not total:
         return None  # kein echter Turn — nichts zu melden
-    window = context_window_for(model)
+    window = effective_window(model, version, compact_settings or {})
     pct = min(int(total / window * 100), 100)
     return {
         "pct": pct,
@@ -499,6 +543,7 @@ def find_active_sessions():
         # enthalten. Lieber eine tote Session zu viel als gar keine Anzeige.
         log.warning("process detection failed — status files unverified")
 
+    compact_settings = read_compact_settings()
     sessions = []
     for st in read_status_files():
         if st.get("kind", "interactive") != "interactive":
@@ -520,7 +565,8 @@ def find_active_sessions():
                 # prüft bewusst großzügiger und macht daraus ein "● ?".
                 continue
         path = st.get("logPath") or session_log_path(sid)
-        data = read_session(path) if path else None
+        data = (read_session(path, st.get("version"), compact_settings)
+                if path else None)
         sessions.append({
             "sid": sid,
             # Claude Codes eigener Name unterscheidet Sessions im selben Ordner.
